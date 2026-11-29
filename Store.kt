@@ -74,7 +74,8 @@ object Store {
 
     /** Один и тот же адрес книги всегда даёт одну и ту же папку — повторное скачивание докачивает. */
     fun idFor(page: String): String {
-        val key = page.substringBefore('#').substringBefore('?').trimEnd('/')
+        // Параметры после «?» сохраняем: на многих сайтах книга задаётся именно ими (…?id=123)
+        val key = page.substringBefore('#').trimEnd('/')
         return "b" + Integer.toHexString(key.hashCode())
     }
 

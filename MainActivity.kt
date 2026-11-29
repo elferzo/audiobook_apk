@@ -3,6 +3,7 @@ package com.kvu.offline
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Typeface
 import android.os.Build
@@ -72,6 +73,11 @@ class MainActivity : Activity() {
     private var idlePos: Pos? = null
     private var resumed = false
 
+    // Режим «книга по ссылке»: страница открыта автоматически, главы ищем сами
+    private var autoToken = 0
+    private var autoLeft = 0
+    private var autoMode = false
+
     private val poll = object : Runnable {
         override fun run() {
             if (!resumed) return
@@ -101,6 +107,7 @@ class MainActivity : Activity() {
         tabCatalog = button("Каталог") { showCatalog() }
         tabs.addView(tabShelf, LinearLayout.LayoutParams(0, WRAP, 1f))
         tabs.addView(tabCatalog, LinearLayout.LayoutParams(0, WRAP, 1f))
+        tabs.addView(button("+ Ссылка") { askLink() }, LinearLayout.LayoutParams(0, WRAP, 1f))
         root.addView(tabs, LinearLayout.LayoutParams(MATCH, WRAP))
 
         val content = FrameLayout(this)
@@ -123,7 +130,7 @@ class MainActivity : Activity() {
         bar.orientation = LinearLayout.HORIZONTAL
         bar.addView(small("←") { web?.let { if (it.canGoBack()) it.goBack() } }, LinearLayout.LayoutParams(dp(52), WRAP))
         bar.addView(small("⟳") { web?.reload() }, LinearLayout.LayoutParams(dp(52), WRAP))
-        bar.addView(button("⬇ Скачать книгу") { grabBook() }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        bar.addView(button("⬇ Скачать книгу") { autoToken++; autoMode = false; autoLeft = 0; grabBook() }, LinearLayout.LayoutParams(0, WRAP, 1f))
         bar.addView(small("⚙") { askHome() }, LinearLayout.LayoutParams(dp(52), WRAP))
         catalogBox.addView(bar, LinearLayout.LayoutParams(MATCH, WRAP))
         content.addView(catalogBox, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -141,6 +148,7 @@ class MainActivity : Activity() {
         }
 
         if (Store.all(this).isEmpty()) showCatalog() else showShelf()
+        if (savedInstanceState == null) handleIntent(intent)
     }
 
     private fun button(text: String, onClick: () -> Unit): Button {
@@ -388,6 +396,27 @@ class MainActivity : Activity() {
                 }
             }
         }
+        if (urls.isEmpty() && autoLeft > 0) {
+            // Плеер на странице мог ещё не построиться — пробуем ещё раз чуть позже
+            autoLeft--
+            val token = autoToken
+            h.postDelayed({ if (token == autoToken && !isDestroyed) grabBook() }, 3000)
+            return
+        }
+        val wasAuto = autoMode
+        autoMode = false
+        autoLeft = 0
+        if (urls.isEmpty() && wasAuto) {
+            AlertDialog.Builder(this)
+                .setTitle("Аудио само не нашлось")
+                .setMessage(
+                    "Страница открыта в «Каталоге». Запустите на ней воспроизведение на несколько секунд " +
+                        "и нажмите «Скачать книгу»."
+                )
+                .setPositiveButton("Понятно", null)
+                .show()
+            return
+        }
         if (urls.isEmpty()) {
             AlertDialog.Builder(this)
                 .setTitle("Главы не найдены")
@@ -441,6 +470,72 @@ class MainActivity : Activity() {
         DownloadService.enqueue(this, id)
         toast("Скачиваю «$title»")
         showShelf()
+    }
+
+    // ---------- книга по ссылке ----------
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    /** Ссылка, которой поделились из браузера («Поделиться» → «Аудиополка»). */
+    private fun handleIntent(i: Intent?) {
+        if (i == null || i.action != Intent.ACTION_SEND) return
+        val text = i.getStringExtra(Intent.EXTRA_TEXT) ?: return
+        openLink(text)
+    }
+
+    private fun askLink() {
+        val input = EditText(this)
+        input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        input.hint = "https://…"
+        val clip = try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
+        } catch (e: Exception) {
+            ""
+        }
+        val fromClip = Regex("https?://\\S+").find(clip)?.value
+        if (fromClip != null) input.setText(fromClip)
+        AlertDialog.Builder(this)
+            .setTitle("Книга по ссылке")
+            .setMessage("Вставьте адрес страницы с книгой. Приложение откроет её, найдёт аудиофайлы и предложит скачать.")
+            .setView(input)
+            .setPositiveButton("Найти") { _, _ -> openLink(input.text.toString()) }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    /** Открывает страницу по ссылке и сам запускает поиск глав, когда она загрузится. */
+    private fun openLink(raw: String) {
+        var url = Regex("https?://\\S+").find(raw)?.value ?: raw.trim()
+        if (url.isEmpty() || url.contains(' ') || !url.contains('.')) {
+            toast("Это не похоже на ссылку")
+            return
+        }
+        if (!url.startsWith("http")) url = "https://$url"
+        showCatalog()
+        val w = web ?: return
+        w.loadUrl(url)
+        autoToken++
+        autoMode = true
+        autoLeft = 2
+        val token = autoToken
+        toast("Открываю страницу и ищу аудио…")
+        h.postDelayed({ waitAndGrab(token, 0) }, 1500)
+    }
+
+    private fun waitAndGrab(token: Int, tries: Int) {
+        if (token != autoToken || isDestroyed) return
+        val w = web ?: return
+        if (w.progress < 100 && tries < 60) {
+            h.postDelayed({ waitAndGrab(token, tries + 1) }, 500)
+            return
+        }
+        // Даём скриптам страницы пару секунд построить плеер
+        h.postDelayed({ if (token == autoToken && !isDestroyed) grabBook() }, 2000)
     }
 
     // ---------- полка ----------
