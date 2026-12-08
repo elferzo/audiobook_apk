@@ -30,6 +30,7 @@ object Tracker {
     private var secs = 0
     private var loaded = false
     private val synced = HashMap<String, String>()
+    private var ensuredDay = ""
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("track", Context.MODE_PRIVATE)
 
@@ -58,7 +59,8 @@ object Tracker {
 
     fun setGoal(ctx: Context, minutes: Int) {
         prefs(ctx).edit().putInt("goal", minutes).apply()
-        syncGoal(ctx)
+        GTasks.reschedule(ctx)
+        GTasks.ensureTodayAsync(ctx)
     }
 
     /** Календари, в которые можно писать. */
@@ -115,6 +117,10 @@ object Tracker {
     fun tick(ctx: Context, b: Book) {
         load(ctx)
         secs++
+        if (ensuredDay != day && GTasks.connected(ctx)) {
+            ensuredDay = day
+            GTasks.ensureTodayAsync(ctx)       // задача на сегодня, если утром её не удалось поставить
+        }
         if (calId(ctx) > 0 && synced[b.id] != day) {
             synced[b.id] = day
             val app = ctx.applicationContext
@@ -217,42 +223,25 @@ object Tracker {
         }
     }
 
-    /** Ежедневное событие «Читать N минут» — создаётся, переименовывается или удаляется по настройкам. */
+    /**
+     * Раньше цель записывалась в календарь ежедневным повторяющимся событием. Теперь это задача
+     * Google Tasks (см. GTasks), поэтому старое событие убираем из календаря целиком.
+     */
     fun syncGoal(ctx: Context) {
         val app = ctx.applicationContext
-        Thread { syncGoalNow(app) }.start()
+        Thread { cleanupLegacyGoalEvent(app) }.start()
     }
 
     @Synchronized
-    private fun syncGoalNow(ctx: Context) {
+    private fun cleanupLegacyGoalEvent(ctx: Context) {
         try {
             if (!hasPerm(ctx)) return
             val p = prefs(ctx)
-            val cal = calId(ctx)
-            val n = goalMin(ctx)
-            val oldCal = p.getLong("goalCal", 0)
-            var ev = p.getLong("goalEvent", 0)
-
-            if (ev > 0 && (oldCal != cal || cal <= 0 || n <= 0)) {
+            val ev = p.getLong("goalEvent", 0)
+            if (ev > 0) {
                 deleteEvent(ctx, ev)
-                ev = 0
+                p.edit().remove("goalEvent").remove("goalCal").apply()
             }
-            if (n > 0 && cal > 0) {
-                val title = "Читать $n минут"
-                if (ev > 0 && eventExists(ctx, ev)) {
-                    val v = ContentValues()
-                    v.put(CalendarContract.Events.TITLE, title)
-                    ctx.contentResolver.update(eventUri(ev), v, null, null)
-                } else {
-                    ev = insertAllDay(ctx, cal, title, utcMidnight(LocalDate.now().toString()), 0, "FREQ=DAILY")
-                    if (ev <= 0) {
-                        lastError = "не удалось создать ежедневное событие цели"
-                        ev = 0
-                    }
-                }
-            }
-            p.edit().putLong("goalCal", cal).putLong("goalEvent", ev).apply()
-            if (ev > 0) lastError = null
         } catch (e: Exception) {
             lastError = e.message ?: e.toString()
         }

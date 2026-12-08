@@ -3,6 +3,7 @@ package com.kvu.offline
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.TimePickerDialog
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -68,6 +69,8 @@ class MainActivity : Activity() {
     private lateinit var calStatus: TextView
     private lateinit var goalStatus: TextView
     private lateinit var calError: TextView
+    private lateinit var tasksStatus: TextView
+    private lateinit var btnTime: Button
     private var pendingAfterPerm: (() -> Unit)? = null
     private lateinit var shelfScroll: ScrollView
     private lateinit var shelfList: LinearLayout
@@ -182,6 +185,10 @@ class MainActivity : Activity() {
 
         if (Store.all(this).isEmpty()) showAdd() else showShelf()
         if (savedInstanceState == null) handleShare(intent)
+
+        Tracker.syncGoal(this)            // убирает старое повторяющееся событие цели из календаря
+        GTasks.reschedule(this)
+        GTasks.ensureTodayAsync(this)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -810,13 +817,34 @@ class MainActivity : Activity() {
         goalStatus.setPadding(0, dp(4), 0, dp(4))
         form.addView(goalStatus)
         form.addView(button("Задать цель") { askGoal() }, LinearLayout.LayoutParams(MATCH, WRAP))
-        val info2 = label(
-            "Цель добавляется в тот же календарь ежедневным событием «Читать N минут». " +
-                "Сколько прослушано сегодня, видно наверху полки.",
+        val info2 = label("Сколько прослушано сегодня, видно наверху полки.", 12f, false)
+        info2.setPadding(0, dp(6), 0, dp(20))
+        form.addView(info2)
+
+        form.addView(label("Задача в Google Tasks", 16f, true))
+        tasksStatus = label("", 14f, false)
+        tasksStatus.setPadding(0, dp(4), 0, dp(4))
+        form.addView(tasksStatus)
+        val tr1 = LinearLayout(this)
+        tr1.orientation = LinearLayout.HORIZONTAL
+        tr1.addView(button("Ключ Google") { askKey() }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        tr1.addView(button("Войти в Google") { loginGoogle() }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        form.addView(tr1, LinearLayout.LayoutParams(MATCH, WRAP))
+        val tr2 = LinearLayout(this)
+        tr2.orientation = LinearLayout.HORIZONTAL
+        btnTime = button("Время") { askTime() }
+        tr2.addView(btnTime, LinearLayout.LayoutParams(0, WRAP, 1f))
+        tr2.addView(button("Выйти") { confirmTasksLogout() }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        form.addView(tr2, LinearLayout.LayoutParams(MATCH, WRAP))
+        val info3 = label(
+            "Каждое утро в выбранное время приложение ставит на сегодня одну задачу «Читать N минут» в Google Tasks. " +
+                "Если телефон без сети, задача появится позже: приложение повторит попытку. " +
+                "Нужен ключ типа «Приложение для ПК» из вашего проекта Google Cloud: вставьте содержимое " +
+                "credentials.json или token.json (с token.json вход выполнять не нужно).",
             12f, false
         )
-        info2.setPadding(0, dp(6), 0, dp(16))
-        form.addView(info2)
+        info3.setPadding(0, dp(6), 0, dp(16))
+        form.addView(info3)
 
         calError = label("", 13f, false)
         calError.setTextColor(0xFFD9534F.toInt())
@@ -829,8 +857,17 @@ class MainActivity : Activity() {
         calStatus.text = if (Tracker.calId(this) > 0) "Подключён: " + Tracker.calName(this) else "Не подключён"
         val g = Tracker.goalMin(this)
         goalStatus.text = if (g > 0) "Цель: читать $g мин в день" else "Цель не задана"
-        val e = Tracker.lastError
-        calError.text = if (e != null) "Ошибка календаря: $e" else ""
+        tasksStatus.text = when {
+            !GTasks.hasKey(this) -> "Не подключено: сначала введите ключ Google"
+            !GTasks.connected(this) -> "Ключ введён. Нажмите «Войти в Google»"
+            GTasks.todayTaskCreated(this) -> "Подключено. Задача на сегодня поставлена"
+            else -> "Подключено. Задача ставится утром"
+        }
+        btnTime.text = "Время: " + String.format("%02d:%02d", GTasks.hour(this), GTasks.minute(this))
+        val errs = ArrayList<String>()
+        Tracker.lastError?.let { errs.add("Ошибка календаря: $it") }
+        GTasks.lastError?.let { errs.add("Ошибка Google Tasks: $it") }
+        calError.text = errs.joinToString("\n")
     }
 
     private fun pickCalendar() {
@@ -873,7 +910,7 @@ class MainActivity : Activity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Отключить календарь?")
-            .setMessage("Ежедневное событие цели будет удалено из календаря. Записи о прослушанных книгах останутся.")
+            .setMessage("Записи о прослушанных книгах в календаре останутся, новые писаться не будут.")
             .setPositiveButton("Отключить") { _, _ ->
                 Tracker.disconnect(this)
                 refreshSettings()
@@ -896,9 +933,69 @@ class MainActivity : Activity() {
                 Tracker.setGoal(this, n)
                 refreshSettings()
                 refreshShelf(true)
-                if (n > 0 && Tracker.calId(this) <= 0) {
-                    toast("Цель сохранена. Подключите календарь — тогда она появится в нём ежедневным событием")
+                if (n > 0 && !GTasks.connected(this)) {
+                    toast("Цель сохранена. Подключите Google Tasks — тогда она будет ставиться задачей каждое утро")
                 }
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun askKey() {
+        val input = EditText(this)
+        input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        input.minLines = 4
+        input.gravity = Gravity.TOP
+        input.hint = "credentials.json, token.json или client_id и client_secret через пробел"
+        AlertDialog.Builder(this)
+            .setTitle("Ключ Google")
+            .setView(input)
+            .setPositiveButton("Сохранить") { _, _ ->
+                if (GTasks.saveKey(this, input.text.toString())) {
+                    toast(if (GTasks.connected(this)) "Ключ сохранён, вход выполнен" else "Ключ сохранён. Теперь «Войти в Google»")
+                } else {
+                    toast("Не удалось разобрать ключ")
+                }
+                refreshSettings()
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun loginGoogle() {
+        if (!GTasks.hasKey(this)) {
+            toast("Сначала введите ключ Google")
+            return
+        }
+        toast("Открываю вход Google в браузере…")
+        GTasks.login(this) { err ->
+            runOnUiThread {
+                refreshSettings()
+                refreshShelf(true)
+                toast(if (err == null) "Google Tasks подключён" else "Вход не выполнен: $err")
+            }
+        }
+    }
+
+    private fun askTime() {
+        TimePickerDialog(this, { _, h, m ->
+            GTasks.setTime(this, h, m)
+            refreshSettings()
+        }, GTasks.hour(this), GTasks.minute(this), true).show()
+    }
+
+    private fun confirmTasksLogout() {
+        if (!GTasks.connected(this)) {
+            toast("Google Tasks не подключён")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Выйти из Google?")
+            .setMessage("Новые задачи ставиться не будут. Уже созданная задача останется в Google Tasks.")
+            .setPositiveButton("Выйти") { _, _ ->
+                GTasks.logout(this)
+                refreshSettings()
             }
             .setNegativeButton("Отмена", null)
             .show()
