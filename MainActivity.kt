@@ -36,11 +36,13 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Collections
@@ -102,6 +104,9 @@ class MainActivity : Activity() {
     private lateinit var tvChapter: TextView
     private lateinit var tvPos: TextView
     private lateinit var tvDur: TextView
+    private lateinit var tvTotal: TextView
+    private lateinit var totalBar: ProgressBar
+    private val durBusy = HashSet<String>()
     private lateinit var seek: SeekBar
     private lateinit var btnPlay: Button
     private lateinit var btnSpeed: Button
@@ -343,6 +348,13 @@ class MainActivity : Activity() {
         seekRow.addView(seek, LinearLayout.LayoutParams(0, WRAP, 1f))
         seekRow.addView(tvDur)
         playerBox.addView(seekRow, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        totalBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        totalBar.max = 1000
+        playerBox.addView(totalBar, LinearLayout.LayoutParams(MATCH, dp(6)))
+        tvTotal = label("", 12f, false)
+        tvTotal.gravity = Gravity.CENTER_HORIZONTAL
+        playerBox.addView(tvTotal, LinearLayout.LayoutParams(MATCH, WRAP))
 
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
@@ -1180,6 +1192,7 @@ class MainActivity : Activity() {
             tvPos.text = time(pos)
         }
         tvDur.text = if (dur > 0) time(dur) else "—"
+        updateTotal(b, index, pos)
 
         val sleepText = when {
             svc == null -> "Сон"
@@ -1191,6 +1204,62 @@ class MainActivity : Activity() {
             else -> "Сон"
         }
         btnSleep.text = sleepText
+    }
+
+    // Длительности глав кэшируются в durs.json (имя файла -> мс); считаем в фоне
+    private fun updateTotal(b: Book, index: Int, pos: Int) {
+        val f = File(b.dir, "durs.json")
+        val cache = HashMap<String, Int>()
+        try {
+            if (f.exists()) {
+                val o = JSONObject(f.readText())
+                for (k in o.keys()) cache[k] = o.optInt(k, 0)
+            }
+        } catch (e: Exception) {
+        }
+        val missing = b.tracks.indices.filter { b.isDone(it) && (cache[b.tracks[it].file] ?: 0) <= 0 }
+        if (missing.isNotEmpty() && durBusy.add(b.id)) {
+            Thread {
+                try {
+                    val r = android.media.MediaMetadataRetriever()
+                    for (i in missing) {
+                        try {
+                            r.setDataSource(b.trackFile(i).absolutePath)
+                            val d = r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toIntOrNull() ?: 0
+                            if (d > 0) cache[b.tracks[i].file] = d
+                        } catch (e: Exception) {
+                        }
+                    }
+                    r.release()
+                    val o = JSONObject()
+                    for ((k, v) in cache) o.put(k, v)
+                    Store.writeAtomic(f, o.toString())
+                } catch (e: Exception) {
+                } finally {
+                    durBusy.remove(b.id)
+                }
+                runOnUiThread { updatePlayer() }
+            }.start()
+        }
+        var total = 0L
+        var before = 0L
+        var unknown = 0
+        for (i in b.tracks.indices) {
+            val d = cache[b.tracks[i].file] ?: 0
+            if (d <= 0) unknown++
+            total += d
+            if (i < index) before += d
+        }
+        if (total <= 0) {
+            tvTotal.text = "Считаю длину книги…"
+            totalBar.progress = 0
+            return
+        }
+        val heard = (before + pos).coerceAtMost(total)
+        val pct = (heard * 100 / total).toInt()
+        totalBar.progress = (heard * 1000 / total).toInt()
+        val tilde = if (unknown > 0) "~" else ""
+        tvTotal.text = "Прослушано ${time(heard.toInt())} из $tilde${time(total.toInt())} · осталось ${time((total - heard).toInt())} · $pct%"
     }
 
     private fun speedText(s: Float): String {
