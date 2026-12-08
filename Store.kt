@@ -74,8 +74,16 @@ object Store {
 
     /** Один и тот же адрес книги всегда даёт одну и ту же папку — повторное скачивание докачивает. */
     fun idFor(page: String): String {
-        // Параметры после «?» сохраняем: на многих сайтах книга задаётся именно ими (…?id=123)
-        val key = page.substringBefore('#').trimEnd('/')
+        val key = page.substringBefore('#').substringBefore('?').trimEnd('/')
+        return "b" + Integer.toHexString(key.hashCode())
+    }
+
+    /**
+     * Папка зависит и от страницы, и от набора выбранных файлов: та же подборка докачивается,
+     * а другая подборка с той же страницы становится отдельной книгой и не путает файлы.
+     */
+    fun idFor(page: String, urls: List<String>): String {
+        val key = page.substringBefore('#').trimEnd('/') + "|" + urls.joinToString("|")
         return "b" + Integer.toHexString(key.hashCode())
     }
 

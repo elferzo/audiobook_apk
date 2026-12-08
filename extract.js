@@ -1,7 +1,8 @@
-// Выполняется внутри открытой страницы книги и возвращает список глав.
+// Выполняется внутри (скрытой) страницы книги и возвращает список аудиофайлов.
 // Ничего не знает о вёрстке конкретного сайта: ищет в скриптах страницы
-// массив объектов со ссылками на аудиофайлы, а если не нашёл — любые ссылки на аудио
-// (полные и относительные, в том числе во фреймах того же сайта).
+// массивы объектов со ссылками на аудио, а если не нашёл — любые ссылки на аудио.
+// Каждому файлу ставится номер набора (group): файлы из одного массива и одного поля — один набор.
+// Так видно, когда на странице лежат две «нарезки» одной книги.
 (function () {
   var AUDIO = /\.(mp3|m4a|m4b|ogg|aac)(\?|#|$)/i;
   var out = { title: '', cover: '', page: location.href, tracks: [] };
@@ -13,30 +14,44 @@
   if (out.cover.indexOf('//') === 0) out.cover = location.protocol + out.cover;
 
   var seen = {};
-  function add(url, title) {
+  var gmap = {};
+  var groupCount = 0;
+  var arrCounter = 0;
+
+  function groupFor(gid) {
+    if (!(gid in gmap)) gmap[gid] = ++groupCount;
+    return gmap[gid];
+  }
+
+  function add(url, title, gid) {
     if (typeof url !== 'string' || !url) return false;
-    url = url.replace(/\\\//g, '/').replace(/&amp;/g, '&');
-    // Относительные адреса (/files/01.mp3, 01.mp3) превращаем в полные
-    try {
-      url = new URL(url, document.baseURI || location.href).href;
-    } catch (e) {
-      return false;
-    }
+    url = url.replace(/\\\//g, '/');
+    if (url.indexOf('//') === 0) url = location.protocol + url;
+    if (url.indexOf('/') === 0) url = location.origin + url;
     if (url.indexOf('http') !== 0) return false;
     if (seen[url]) return false;
     seen[url] = 1;
-    out.tracks.push({ url: url, title: typeof title === 'string' ? title : '' });
+    out.tracks.push({
+      url: url,
+      title: typeof title === 'string' ? title : '',
+      group: groupFor(gid)
+    });
     return true;
   }
 
+  // Берём все поля объекта, похожие на ссылку на аудио (а не только первое).
   function fromArray(arr) {
     var n = 0;
+    var id = ++arrCounter;
     for (var i = 0; i < arr.length; i++) {
       var it = arr[i];
       if (!it || typeof it !== 'object') continue;
-      var u = it.url || it.file || it.src || it.mp3 || it.audio;
-      if (typeof u === 'string' && AUDIO.test(u.replace(/\\\//g, '/'))) {
-        if (add(u, it.title || it.name || '')) n++;
+      var title = it.title || it.name || '';
+      for (var k in it) {
+        var v = it[k];
+        if (typeof v === 'string' && AUDIO.test(v.replace(/\\\//g, '/'))) {
+          if (add(v, title, id + '|' + k)) n++;
+        }
       }
     }
     return n;
@@ -76,7 +91,7 @@
     return -1;
   }
 
-  // 1. Плейлист в скриптах страницы
+  // 1. Плейлисты в скриптах страницы
   var scripts = document.scripts;
   for (var s = 0; s < scripts.length; s++) {
     if (scripts[s].src) continue;
@@ -91,46 +106,18 @@
     }
   }
 
-  // Код страницы вместе с вложенными фреймами того же сайта
-  function pageHtml() {
-    var h = document.documentElement.innerHTML;
-    var frames = document.querySelectorAll('iframe');
-    for (var f = 0; f < frames.length; f++) {
-      try {
-        var d = frames[f].contentDocument;
-        if (d && d.documentElement) h += '\n' + d.documentElement.innerHTML;
-      } catch (e) {}
-    }
-    return h.replace(/&quot;/g, '"');
-  }
-
-  // 2. Любые полные ссылки на аудио в коде страницы
-  var html = '';
-  var found;
+  // 2. Любые ссылки на аудио в коде страницы
   if (!out.tracks.length) {
-    html = pageHtml();
+    var html = document.documentElement.innerHTML;
     var re = /https?:\\?\/\\?\/[^"'\s<>]+?\.(?:mp3|m4a|m4b)(?:\?[^"'\s<>\\]*)?/gi;
-    while ((found = re.exec(html)) !== null) add(found[0], '');
-  }
-
-  // 2а. Относительные ссылки на аудио в кавычках: "/files/01.mp3"
-  if (!out.tracks.length) {
-    var reRel = /["']([^"'\s<>]{1,500}?\.(?:mp3|m4a|m4b)(?:\?[^"'\s<>]*)?)["']/gi;
-    while ((found = reRel.exec(html)) !== null) add(found[1], '');
+    var found;
+    while ((found = re.exec(html)) !== null) add(found[0], '', 'html');
   }
 
   // 3. То, что сейчас играет
   if (!out.tracks.length) {
     var media = document.querySelectorAll('audio, audio source');
-    for (var a = 0; a < media.length; a++) add(media[a].currentSrc || media[a].src, '');
-  }
-
-  // 4. Аудио, которое страница уже запрашивала
-  if (!out.tracks.length && window.performance && performance.getEntriesByType) {
-    var loaded = performance.getEntriesByType('resource');
-    for (var r = 0; r < loaded.length; r++) {
-      if (AUDIO.test(loaded[r].name)) add(loaded[r].name, '');
-    }
+    for (var a = 0; a < media.length; a++) add(media[a].currentSrc || media[a].src, '', 'media');
   }
 
   return JSON.stringify(out);

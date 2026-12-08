@@ -11,6 +11,7 @@ cp MainActivity.kt "$SRC/"
 cp PlayerService.kt "$SRC/"
 cp DownloadService.kt "$SRC/"
 cp Store.kt "$SRC/"
+cp Tracker.kt "$SRC/"
 
 cp AndroidManifest.xml app/src/main/
 cp ic_launcher.xml app/src/main/res/drawable/

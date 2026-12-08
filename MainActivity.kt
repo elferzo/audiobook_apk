@@ -1,11 +1,15 @@
 package com.kvu.offline
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -16,17 +20,19 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
-import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
@@ -34,12 +40,20 @@ import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Collections
+
+/** Один найденный на странице аудиофайл. group — номер «набора» (нарезки), size — размер в байтах или -1. */
+class Found(val url: String, val title: String, val group: Int) {
+    var size: Long = -1
+    var checked: Boolean = true
+    var num: Int = 0
+}
 
 class MainActivity : Activity() {
 
     companion object {
-        const val DEFAULT_HOME = "https://knigavuhe.org/"
         const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
         const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
     }
@@ -48,14 +62,38 @@ class MainActivity : Activity() {
     private val captured: MutableList<String> = Collections.synchronizedList(ArrayList<String>())
 
     private lateinit var tabShelf: Button
-    private lateinit var tabCatalog: Button
+    private lateinit var tabAdd: Button
+    private lateinit var tabSettings: Button
+    private lateinit var settingsScroll: ScrollView
+    private lateinit var calStatus: TextView
+    private lateinit var goalStatus: TextView
+    private lateinit var calError: TextView
+    private var pendingAfterPerm: (() -> Unit)? = null
     private lateinit var shelfScroll: ScrollView
     private lateinit var shelfList: LinearLayout
-    private lateinit var catalogBox: LinearLayout
-    private lateinit var webHolder: FrameLayout
-    private lateinit var pageProgress: ProgressBar
-    private var web: WebView? = null
 
+    // экран «Добавить книгу»
+    private lateinit var addBox: LinearLayout
+    private lateinit var urlInput: EditText
+    private lateinit var addStatus: TextView
+    private lateinit var resultBox: LinearLayout
+    private lateinit var titleInput: EditText
+    private lateinit var foundSummary: TextView
+    private lateinit var resultList: LinearLayout
+    private lateinit var btnGo: Button
+    private lateinit var probeHolder: FrameLayout
+
+    private var found: List<Found> = emptyList()
+    private val boxOf = HashMap<Found, CheckBox>()
+    private val groupBoxes = HashMap<Int, CheckBox>()
+    private var bulk = false
+    private var foundPage = ""
+    private var foundCover = ""
+    private var probe: WebView? = null
+    private var probeDone = true
+    private var searchToken = 0
+
+    // панель плеера
     private lateinit var playerBox: LinearLayout
     private lateinit var tvBook: TextView
     private lateinit var tvChapter: TextView
@@ -72,11 +110,6 @@ class MainActivity : Activity() {
     private var idleBook: Book? = null
     private var idlePos: Pos? = null
     private var resumed = false
-
-    // Режим «книга по ссылке»: страница открыта автоматически, главы ищем сами
-    private var autoToken = 0
-    private var autoLeft = 0
-    private var autoMode = false
 
     private val poll = object : Runnable {
         override fun run() {
@@ -97,17 +130,24 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         actionBar?.hide()
 
+        // User-Agent нужен загрузчику, чтобы скачивать теми же «глазами», какими страница была открыта
+        try {
+            prefs().edit().putString("ua", android.webkit.WebSettings.getDefaultUserAgent(this)).apply()
+        } catch (e: Exception) {
+        }
+
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
         root.fitsSystemWindows = true
 
         val tabs = LinearLayout(this)
         tabs.orientation = LinearLayout.HORIZONTAL
-        tabShelf = button("Моя полка") { showShelf() }
-        tabCatalog = button("Каталог") { showCatalog() }
+        tabShelf = tabButton("Моя полка") { showShelf() }
+        tabAdd = tabButton("＋ Добавить книгу") { showAdd() }
+        tabSettings = tabButton("⚙") { showSettings() }
         tabs.addView(tabShelf, LinearLayout.LayoutParams(0, WRAP, 1f))
-        tabs.addView(tabCatalog, LinearLayout.LayoutParams(0, WRAP, 1f))
-        tabs.addView(button("+ Ссылка") { askLink() }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        tabs.addView(tabAdd, LinearLayout.LayoutParams(0, WRAP, 1.5f))
+        tabs.addView(tabSettings, LinearLayout.LayoutParams(0, WRAP, 0.5f))
         root.addView(tabs, LinearLayout.LayoutParams(MATCH, WRAP))
 
         val content = FrameLayout(this)
@@ -118,22 +158,15 @@ class MainActivity : Activity() {
         shelfScroll.addView(shelfList, FrameLayout.LayoutParams(MATCH, WRAP))
         content.addView(shelfScroll, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        catalogBox = LinearLayout(this)
-        catalogBox.orientation = LinearLayout.VERTICAL
-        pageProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
-        pageProgress.max = 100
-        pageProgress.visibility = View.GONE
-        catalogBox.addView(pageProgress, LinearLayout.LayoutParams(MATCH, dp(3)))
-        webHolder = FrameLayout(this)
-        catalogBox.addView(webHolder, LinearLayout.LayoutParams(MATCH, 0, 1f))
-        val bar = LinearLayout(this)
-        bar.orientation = LinearLayout.HORIZONTAL
-        bar.addView(small("←") { web?.let { if (it.canGoBack()) it.goBack() } }, LinearLayout.LayoutParams(dp(52), WRAP))
-        bar.addView(small("⟳") { web?.reload() }, LinearLayout.LayoutParams(dp(52), WRAP))
-        bar.addView(button("⬇ Скачать книгу") { autoToken++; autoMode = false; autoLeft = 0; grabBook() }, LinearLayout.LayoutParams(0, WRAP, 1f))
-        bar.addView(small("⚙") { askHome() }, LinearLayout.LayoutParams(dp(52), WRAP))
-        catalogBox.addView(bar, LinearLayout.LayoutParams(MATCH, WRAP))
-        content.addView(catalogBox, FrameLayout.LayoutParams(MATCH, MATCH))
+        buildAdd()
+        content.addView(addBox, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        buildSettings()
+        content.addView(settingsScroll, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        // Невидимое окно, в котором открывается страница книги, чтобы достать список файлов
+        probeHolder = FrameLayout(this)
+        content.addView(probeHolder, FrameLayout.LayoutParams(1, 1))
         root.addView(content, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
         buildPlayer()
@@ -147,8 +180,23 @@ class MainActivity : Activity() {
             }
         }
 
-        if (Store.all(this).isEmpty()) showCatalog() else showShelf()
-        if (savedInstanceState == null) handleIntent(intent)
+        if (Store.all(this).isEmpty()) showAdd() else showShelf()
+        if (savedInstanceState == null) handleShare(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShare(intent)
+    }
+
+    /** Ссылка, присланная через «Поделиться»: подставляем и сразу ищем файлы. */
+    private fun handleShare(i: Intent?) {
+        if (i == null || i.action != Intent.ACTION_SEND) return
+        val text = i.getStringExtra(Intent.EXTRA_TEXT) ?: return
+        showAdd()
+        urlInput.setText(text)
+        findFiles()
     }
 
     private fun button(text: String, onClick: () -> Unit): Button {
@@ -156,6 +204,13 @@ class MainActivity : Activity() {
         b.text = text
         b.isAllCaps = false
         b.setOnClickListener { onClick() }
+        return b
+    }
+
+    private fun tabButton(text: String, onClick: () -> Unit): Button {
+        val b = button(text, onClick)
+        b.minWidth = 0
+        b.minimumWidth = 0
         return b
     }
 
@@ -173,6 +228,67 @@ class MainActivity : Activity() {
         t.textSize = sizeSp
         if (bold) t.setTypeface(t.typeface, Typeface.BOLD)
         return t
+    }
+
+    private fun buildAdd() {
+        addBox = LinearLayout(this)
+        addBox.orientation = LinearLayout.VERTICAL
+
+        val scroll = ScrollView(this)
+        scroll.isFillViewport = false
+        val form = LinearLayout(this)
+        form.orientation = LinearLayout.VERTICAL
+        form.setPadding(dp(12), dp(10), dp(12), dp(10))
+
+        form.addView(label("Ссылка на страницу книги", 14f, true))
+        urlInput = EditText(this)
+        urlInput.hint = "https://…"
+        urlInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        urlInput.imeOptions = EditorInfo.IME_ACTION_GO
+        urlInput.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_GO) {
+                findFiles()
+                true
+            } else false
+        }
+        form.addView(urlInput, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.addView(button("Вставить") { pasteLink() }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        row.addView(button("Найти файлы") { findFiles() }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        form.addView(row, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        addStatus = label("", 13f, false)
+        addStatus.setPadding(0, dp(4), 0, dp(4))
+        form.addView(addStatus)
+
+        resultBox = LinearLayout(this)
+        resultBox.orientation = LinearLayout.VERTICAL
+        resultBox.visibility = View.GONE
+        resultBox.addView(label("Название книги", 13f, true))
+        titleInput = EditText(this)
+        titleInput.inputType = InputType.TYPE_CLASS_TEXT
+        resultBox.addView(titleInput, LinearLayout.LayoutParams(MATCH, WRAP))
+        foundSummary = label("", 13f, false)
+        foundSummary.setPadding(0, dp(6), 0, 0)
+        resultBox.addView(foundSummary)
+        val sel = LinearLayout(this)
+        sel.orientation = LinearLayout.HORIZONTAL
+        sel.addView(button("Выбрать все") { setAll(true) }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        sel.addView(button("Снять все") { setAll(false) }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        resultBox.addView(sel, LinearLayout.LayoutParams(MATCH, WRAP))
+        resultList = LinearLayout(this)
+        resultList.orientation = LinearLayout.VERTICAL
+        resultBox.addView(resultList, LinearLayout.LayoutParams(MATCH, WRAP))
+        form.addView(resultBox, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        scroll.addView(form, FrameLayout.LayoutParams(MATCH, WRAP))
+        addBox.addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
+
+        btnGo = button("Скачать выбранные") { startDownload() }
+        btnGo.visibility = View.GONE
+        addBox.addView(btnGo, LinearLayout.LayoutParams(MATCH, WRAP))
     }
 
     private fun buildPlayer() {
@@ -245,27 +361,35 @@ class MainActivity : Activity() {
 
     // ---------- вкладки ----------
 
+    private fun showTab(tab: Int) {
+        shelfScroll.visibility = if (tab == 0) View.VISIBLE else View.GONE
+        addBox.visibility = if (tab == 1) View.VISIBLE else View.GONE
+        settingsScroll.visibility = if (tab == 2) View.VISIBLE else View.GONE
+        tabShelf.isEnabled = tab != 0
+        tabAdd.isEnabled = tab != 1
+        tabSettings.isEnabled = tab != 2
+    }
+
     private fun showShelf() {
-        shelfScroll.visibility = View.VISIBLE
-        catalogBox.visibility = View.GONE
-        tabShelf.isEnabled = false
-        tabCatalog.isEnabled = true
+        showTab(0)
+        hideKeyboard()
         refreshShelf(true)
     }
 
-    private fun showCatalog() {
-        shelfScroll.visibility = View.GONE
-        catalogBox.visibility = View.VISIBLE
-        tabShelf.isEnabled = true
-        tabCatalog.isEnabled = false
-        if (web == null) createWeb()
+    private fun showAdd() {
+        showTab(1)
+    }
+
+    private fun showSettings() {
+        showTab(2)
+        hideKeyboard()
+        refreshSettings()
     }
 
     @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
     override fun onBackPressed() {
-        val w = web
-        if (catalogBox.visibility == View.VISIBLE) {
-            if (w != null && w.canGoBack()) w.goBack() else showShelf()
+        if (shelfScroll.visibility != View.VISIBLE) {
+            showShelf()
             return
         }
         super.onBackPressed()
@@ -287,36 +411,89 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        web?.destroy()
-        web = null
+        searchToken++
+        disposeProbe()
         super.onDestroy()
     }
 
-    // ---------- каталог (встроенный браузер) ----------
+    private fun hideKeyboard() {
+        try {
+            getSystemService(InputMethodManager::class.java)
+                .hideSoftInputFromWindow(urlInput.windowToken, 0)
+        } catch (e: Exception) {
+        }
+    }
 
-    private fun createWeb() {
+    private fun pasteLink() {
+        val cm = getSystemService(ClipboardManager::class.java)
+        val t = try {
+            cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+        } catch (e: Exception) {
+            null
+        }
+        if (t.isNullOrBlank()) {
+            toast("Буфер обмена пуст")
+        } else {
+            urlInput.setText(t.trim())
+        }
+    }
+
+    // ---------- поиск файлов по ссылке ----------
+
+    private fun disposeProbe() {
+        val w = probe ?: return
+        probe = null
+        h.post {
+            try {
+                w.stopLoading()
+                probeHolder.removeView(w)
+                w.destroy()
+            } catch (e: Exception) {
+            }
+        }
+    }
+
+    private fun findFiles() {
+        val raw = urlInput.text.toString()
+        var url = Regex("https?://\\S+").find(raw)?.value ?: raw.trim()
+        if (url.isEmpty()) {
+            toast("Вставьте ссылку на страницу книги")
+            return
+        }
+        if (!url.startsWith("http")) url = "https://$url"
+        urlInput.setText(url)
+        hideKeyboard()
+
+        val js = try {
+            assets.open("extract.js").bufferedReader().use { it.readText() }
+        } catch (e: Exception) {
+            toast("Не найден extract.js")
+            return
+        }
+
+        searchToken++
+        val token = searchToken
+        probeDone = false
+        captured.clear()
+        found = emptyList()
+        resultBox.visibility = View.GONE
+        btnGo.visibility = View.GONE
+        addStatus.text = "Открываю страницу…"
+        disposeProbe()
+
         val w = WebView(this)
         val s = w.settings
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
-        s.loadWithOverviewMode = true
-        s.useWideViewPort = true
+        s.blockNetworkImage = true          // картинки и реклама не нужны — быстрее и дешевле по трафику
+        s.mediaPlaybackRequiresUserGesture = true
         CookieManager.getInstance().setAcceptCookie(true)
-        prefs().edit().putString("ua", s.userAgentString).apply()
 
+        var started = false
         w.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val scheme = request?.url?.scheme ?: ""
                 return !(scheme == "http" || scheme == "https")
-            }
-
-            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                captured.clear()
-                pageProgress.visibility = View.VISIBLE
-            }
-
-            override fun onPageFinished(view: WebView?, url: String?) {
-                pageProgress.visibility = View.GONE
             }
 
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
@@ -328,115 +505,89 @@ class MainActivity : Activity() {
                 }
                 return null
             }
-        }
-        w.webChromeClient = object : WebChromeClient() {
-            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                pageProgress.progress = newProgress
+
+            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                if (request?.isForMainFrame == true && token == searchToken && !probeDone) {
+                    failSearch(token, "Не удалось открыть страницу: ${error?.description ?: "ошибка сети"}")
+                }
+            }
+
+            override fun onPageFinished(view: WebView?, pageUrl: String?) {
+                if (started || token != searchToken || probeDone) return
+                started = true
+                addStatus.text = "Ищу аудиофайлы…"
+                h.postDelayed({ attempt(token, js, 1, url) }, 800)
             }
         }
-        webHolder.addView(w, FrameLayout.LayoutParams(MATCH, MATCH))
-        web = w
-        w.loadUrl(prefs().getString("home", DEFAULT_HOME) ?: DEFAULT_HOME)
+        probe = w
+        probeHolder.addView(w, FrameLayout.LayoutParams(1, 1))
+        w.loadUrl(url)
+
+        // страховка: если страница так и не «закончила» загрузку — пробуем взять то, что есть
+        h.postDelayed({
+            if (token == searchToken && !probeDone) attempt(token, js, 3, url)
+        }, 30000)
     }
 
-    private fun askHome() {
-        val input = EditText(this)
-        input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        input.setText(prefs().getString("home", DEFAULT_HOME))
-        AlertDialog.Builder(this)
-            .setTitle("Адрес каталога")
-            .setMessage("Если сайт переехал на другой адрес, укажите его здесь.")
-            .setView(input)
-            .setPositiveButton("Открыть") { _, _ ->
-                var url = input.text.toString().trim()
-                if (url.isEmpty()) url = DEFAULT_HOME
-                if (!url.startsWith("http")) url = "https://$url"
-                prefs().edit().putString("home", url).apply()
-                web?.loadUrl(url)
+    private fun attempt(token: Int, js: String, n: Int, page: String) {
+        if (token != searchToken || probeDone) return
+        val w = probe ?: return
+        w.evaluateJavascript(js) { res ->
+            if (token != searchToken || probeDone) return@evaluateJavascript
+            val o = parseResult(res)
+            val list = tracksOf(o)
+            when {
+                list.isNotEmpty() -> finishFound(token, page, o, list)
+                n >= 3 -> {
+                    val fallback = ArrayList<Found>()
+                    synchronized(captured) {
+                        for (u in captured) fallback.add(Found(u, "", 1))
+                    }
+                    if (fallback.isNotEmpty()) finishFound(token, page, o, fallback)
+                    else failSearch(
+                        token,
+                        "Аудиофайлы на странице не найдены. Проверьте, что это ссылка на страницу самой книги, а не на каталог."
+                    )
+                }
+                else -> h.postDelayed({ attempt(token, js, n + 1, page) }, 2000)
             }
-            .setNegativeButton("Отмена", null)
-            .show()
-    }
-
-    /** Кнопка «Скачать книгу»: спрашиваем у открытой страницы список глав. */
-    private fun grabBook() {
-        val w = web ?: return
-        val js = try {
-            assets.open("extract.js").bufferedReader().use { it.readText() }
-        } catch (e: Exception) {
-            toast("Не найден extract.js")
-            return
         }
-        w.evaluateJavascript(js) { res -> onExtracted(res) }
     }
 
-    private fun onExtracted(res: String?) {
-        var o = JSONObject()
+    private fun parseResult(res: String?): JSONObject {
         try {
             val inner = JSONTokener(res ?: "null").nextValue()
-            if (inner is String) o = JSONObject(inner)
+            if (inner is String) return JSONObject(inner)
         } catch (e: Exception) {
         }
+        return JSONObject()
+    }
+
+    private fun tracksOf(o: JSONObject): List<Found> {
         val arr = o.optJSONArray("tracks") ?: JSONArray()
-        val urls = ArrayList<String>()
-        val titles = ArrayList<String>()
+        val list = ArrayList<Found>()
         for (i in 0 until arr.length()) {
             val t = arr.optJSONObject(i) ?: continue
             val u = t.optString("url")
-            if (u.startsWith("http")) {
-                urls.add(u)
-                titles.add(t.optString("title"))
-            }
+            if (u.startsWith("http")) list.add(Found(u, t.optString("title"), maxOf(1, t.optInt("group", 1))))
         }
-        if (urls.isEmpty()) {
-            synchronized(captured) {
-                for (u in captured) {
-                    urls.add(u)
-                    titles.add("")
-                }
-            }
-        }
-        if (urls.isEmpty() && autoLeft > 0) {
-            // Плеер на странице мог ещё не построиться — пробуем ещё раз чуть позже
-            autoLeft--
-            val token = autoToken
-            h.postDelayed({ if (token == autoToken && !isDestroyed) grabBook() }, 3000)
-            return
-        }
-        val wasAuto = autoMode
-        autoMode = false
-        autoLeft = 0
-        if (urls.isEmpty() && wasAuto) {
-            AlertDialog.Builder(this)
-                .setTitle("Аудио само не нашлось")
-                .setMessage(
-                    "Страница открыта в «Каталоге». Запустите на ней воспроизведение на несколько секунд " +
-                        "и нажмите «Скачать книгу»."
-                )
-                .setPositiveButton("Понятно", null)
-                .show()
-            return
-        }
-        if (urls.isEmpty()) {
-            AlertDialog.Builder(this)
-                .setTitle("Главы не найдены")
-                .setMessage(
-                    "На этой странице не видно аудио. Откройте страницу самой книги (где плеер), " +
-                        "при необходимости запустите воспроизведение на пару секунд и нажмите «Скачать книгу» ещё раз."
-                )
-                .setPositiveButton("Понятно", null)
-                .show()
-            return
-        }
-        val page = o.optString("page").ifEmpty { web?.url ?: "" }
+        return list
+    }
+
+    private fun failSearch(token: Int, text: String) {
+        if (token != searchToken) return
+        probeDone = true
+        disposeProbe()
+        addStatus.text = text
+    }
+
+    private fun finishFound(token: Int, page: String, o: JSONObject, list: List<Found>) {
+        if (token != searchToken) return
+        probeDone = true
+        disposeProbe()
         val title = cleanTitle(o.optString("title")).ifEmpty { "Книга" }
-        val cover = o.optString("cover")
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setMessage("Глав: ${urls.size}. Скачать на телефон?")
-            .setPositiveButton("Скачать") { _, _ -> startDownload(page, title, cover, urls, titles) }
-            .setNegativeButton("Отмена", null)
-            .show()
+        showFound(page, title, o.optString("cover"), list)
+        probeSizes(list, token)
     }
 
     private fun cleanTitle(raw: String): String {
@@ -446,19 +597,164 @@ class MainActivity : Activity() {
         return t.trim()
     }
 
-    private fun startDownload(page: String, title: String, cover: String, urls: List<String>, titles: List<String>) {
-        val id = Store.idFor(page)
+    // ---------- список найденного с галочками ----------
+
+    private fun showFound(page: String, title: String, cover: String, list: List<Found>) {
+        found = list
+        foundPage = page
+        foundCover = cover
+        val groups = list.map { it.group }.distinct().sorted()
+
+        // Если на странице несколько наборов (разная нарезка одной книги), по умолчанию
+        // отмечен только первый — остальное пользователь отмечает сам.
+        for (f in list) f.checked = groups.size <= 1 || f.group == groups[0]
+
+        titleInput.setText(title)
+        resultList.removeAllViews()
+        boxOf.clear()
+        groupBoxes.clear()
+
+        for (g in groups) {
+            val items = list.filter { it.group == g }
+            if (groups.size > 1) {
+                val hb = CheckBox(this)
+                hb.text = "Набор $g · ${items.size} шт."
+                hb.setTypeface(hb.typeface, Typeface.BOLD)
+                hb.setPadding(0, dp(10), 0, 0)
+                hb.setOnCheckedChangeListener { _, on ->
+                    if (!bulk) {
+                        bulk = true
+                        for (f in items) {
+                            f.checked = on
+                            boxOf[f]?.isChecked = on
+                        }
+                        bulk = false
+                        updateSelection()
+                    }
+                }
+                groupBoxes[g] = hb
+                resultList.addView(hb)
+            }
+            var n = 0
+            for (f in items) {
+                n++
+                f.num = n
+                val cb = CheckBox(this)
+                cb.text = rowText(f)
+                cb.isChecked = f.checked
+                cb.setOnCheckedChangeListener { _, on ->
+                    if (!bulk) {
+                        f.checked = on
+                        updateSelection()
+                    }
+                }
+                boxOf[f] = cb
+                resultList.addView(cb)
+            }
+        }
+
+        foundSummary.text = if (groups.size > 1) {
+            "Найдено файлов: ${list.size}, наборов: ${groups.size}. На странице одна и та же книга лежит " +
+                "в разной нарезке — отметьте нужный набор целиком или отдельные файлы."
+        } else {
+            "Найдено файлов: ${list.size}."
+        }
+        addStatus.text = "Отметьте нужное и нажмите «Скачать выбранные»."
+        resultBox.visibility = View.VISIBLE
+        btnGo.visibility = View.VISIBLE
+        updateSelection()
+    }
+
+    private fun rowText(f: Found): String {
+        val name = if (f.title.isNotBlank()) f.title
+        else Uri.decode(f.url.substringBefore('?').substringAfterLast('/'))
+        val sz = if (f.size > 0) " · " + sizeText(f.size) else ""
+        return "${f.num}. $name$sz"
+    }
+
+    private fun sizeText(b: Long): String {
+        val mb = Math.round(b / 1048576.0)
+        return if (mb < 1) "<1 МБ" else "$mb МБ"
+    }
+
+    private fun setAll(on: Boolean) {
+        bulk = true
+        for (f in found) {
+            f.checked = on
+            boxOf[f]?.isChecked = on
+        }
+        bulk = false
+        updateSelection()
+    }
+
+    private fun updateSelection() {
+        val sel = found.filter { it.checked }
+        var text = "Скачать выбранные: ${sel.size} шт."
+        if (sel.isNotEmpty() && sel.all { it.size > 0 }) {
+            text += " · ~" + sizeText(sel.sumOf { it.size })
+        }
+        btnGo.text = text
+        btnGo.isEnabled = sel.isNotEmpty()
+
+        bulk = true
+        for ((g, cb) in groupBoxes) {
+            val items = found.filter { it.group == g }
+            cb.isChecked = items.isNotEmpty() && items.all { it.checked }
+        }
+        bulk = false
+    }
+
+    /** Узнаём размеры файлов (по заголовкам, без скачивания) — по ним видно, где какая нарезка. */
+    private fun probeSizes(list: List<Found>, token: Int) {
+        val ua = prefs().getString("ua", DownloadService.DEFAULT_UA) ?: DownloadService.DEFAULT_UA
+        val referer = foundPage
+        Thread {
+            for (f in list) {
+                if (token != searchToken) return@Thread
+                var size = -1L
+                try {
+                    val c = URL(f.url).openConnection() as HttpURLConnection
+                    try {
+                        c.requestMethod = "HEAD"
+                        c.connectTimeout = 8000
+                        c.readTimeout = 8000
+                        c.setRequestProperty("User-Agent", ua)
+                        if (referer.isNotEmpty()) c.setRequestProperty("Referer", referer)
+                        val cookies = CookieManager.getInstance().getCookie(f.url)
+                        if (!cookies.isNullOrEmpty()) c.setRequestProperty("Cookie", cookies)
+                        if (c.responseCode in 200..299) size = c.contentLengthLong
+                    } finally {
+                        c.disconnect()
+                    }
+                } catch (e: Exception) {
+                }
+                f.size = size
+                runOnUiThread {
+                    if (token == searchToken) {
+                        boxOf[f]?.text = rowText(f)
+                        updateSelection()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun startDownload() {
+        val sel = found.filter { it.checked }
+        if (sel.isEmpty()) return
+        val title = titleInput.text.toString().trim().ifEmpty { "Книга" }
+        val id = Store.idFor(foundPage, sel.map { it.url })
         val b = Book(id, Store.dirFor(this, id))
         b.title = title
-        b.page = page
-        b.cover = cover
-        for (i in urls.indices) {
-            val path = urls[i].substringBefore('?').substringBefore('#')
+        b.page = foundPage
+        b.cover = foundCover
+        for (i in sel.indices) {
+            val path = sel[i].url.substringBefore('?').substringBefore('#')
             var ext = path.substringAfterLast('.', "mp3").lowercase()
             if (ext != "mp3" && ext != "m4a" && ext != "m4b" && ext != "ogg" && ext != "aac") ext = "mp3"
             val name = String.format("%03d.%s", i + 1, ext)
-            val t = titles.getOrNull(i)?.trim() ?: ""
-            b.tracks.add(Track(if (t.isNotEmpty()) t else "Глава ${i + 1}", urls[i], name))
+            val t = sel[i].title.trim()
+            b.tracks.add(Track(if (t.isNotEmpty()) t else "Глава ${i + 1}", sel[i].url, name))
         }
         try {
             b.saveMeta()
@@ -469,73 +765,153 @@ class MainActivity : Activity() {
         DownloadService.lastError = null
         DownloadService.enqueue(this, id)
         toast("Скачиваю «$title»")
+
+        // форма очищается — можно сразу добавлять следующую книгу
+        searchToken++
+        found = emptyList()
+        boxOf.clear()
+        groupBoxes.clear()
+        resultList.removeAllViews()
+        resultBox.visibility = View.GONE
+        btnGo.visibility = View.GONE
+        addStatus.text = ""
+        urlInput.setText("")
         showShelf()
     }
 
-    // ---------- книга по ссылке ----------
+    // ---------- настройки: календарь и цель ----------
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleIntent(intent)
+    private fun buildSettings() {
+        settingsScroll = ScrollView(this)
+        val form = LinearLayout(this)
+        form.orientation = LinearLayout.VERTICAL
+        form.setPadding(dp(12), dp(10), dp(12), dp(10))
+
+        form.addView(label("Календарь", 16f, true))
+        calStatus = label("", 14f, false)
+        calStatus.setPadding(0, dp(4), 0, dp(4))
+        form.addView(calStatus)
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.addView(button("Выбрать календарь") { pickCalendar() }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        row.addView(button("Отключить") { confirmDisconnect() }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        form.addView(row, LinearLayout.LayoutParams(MATCH, WRAP))
+        val info = label(
+            "Прослушивание записывается в календарь на телефоне — он синхронизируется с Google Календарём, " +
+                "а запись работает и без интернета. На каждую книгу создаётся одно событие вида " +
+                "Автор_Название на несколько дней: от первого дня прослушивания до последнего.",
+            12f, false
+        )
+        info.setPadding(0, dp(6), 0, dp(20))
+        form.addView(info)
+
+        form.addView(label("Цель на день", 16f, true))
+        goalStatus = label("", 14f, false)
+        goalStatus.setPadding(0, dp(4), 0, dp(4))
+        form.addView(goalStatus)
+        form.addView(button("Задать цель") { askGoal() }, LinearLayout.LayoutParams(MATCH, WRAP))
+        val info2 = label(
+            "Цель добавляется в тот же календарь ежедневным событием «Читать N минут». " +
+                "Сколько прослушано сегодня, видно наверху полки.",
+            12f, false
+        )
+        info2.setPadding(0, dp(6), 0, dp(16))
+        form.addView(info2)
+
+        calError = label("", 13f, false)
+        calError.setTextColor(0xFFD9534F.toInt())
+        form.addView(calError)
+
+        settingsScroll.addView(form, FrameLayout.LayoutParams(MATCH, WRAP))
     }
 
-    /** Ссылка, которой поделились из браузера («Поделиться» → «Аудиополка»). */
-    private fun handleIntent(i: Intent?) {
-        if (i == null || i.action != Intent.ACTION_SEND) return
-        val text = i.getStringExtra(Intent.EXTRA_TEXT) ?: return
-        openLink(text)
+    private fun refreshSettings() {
+        calStatus.text = if (Tracker.calId(this) > 0) "Подключён: " + Tracker.calName(this) else "Не подключён"
+        val g = Tracker.goalMin(this)
+        goalStatus.text = if (g > 0) "Цель: читать $g мин в день" else "Цель не задана"
+        val e = Tracker.lastError
+        calError.text = if (e != null) "Ошибка календаря: $e" else ""
     }
 
-    private fun askLink() {
-        val input = EditText(this)
-        input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        input.hint = "https://…"
-        val clip = try {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-            cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
-        } catch (e: Exception) {
-            ""
+    private fun pickCalendar() {
+        if (!Tracker.hasPerm(this)) {
+            pendingAfterPerm = { pickCalendar() }
+            requestPermissions(arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR), 3)
+            return
         }
-        val fromClip = Regex("https?://\\S+").find(clip)?.value
-        if (fromClip != null) input.setText(fromClip)
+        val list = try {
+            Tracker.calendars(this)
+        } catch (e: Exception) {
+            emptyList()
+        }
+        if (list.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("Календари не найдены")
+                .setMessage(
+                    "На телефоне нет календаря, в который можно писать. Добавьте аккаунт Google в настройках " +
+                        "телефона и включите синхронизацию календаря."
+                )
+                .setPositiveButton("Понятно", null)
+                .show()
+            return
+        }
+        val names = Array(list.size) { list[it].name + " (" + list[it].account + ")" }
         AlertDialog.Builder(this)
-            .setTitle("Книга по ссылке")
-            .setMessage("Вставьте адрес страницы с книгой. Приложение откроет её, найдёт аудиофайлы и предложит скачать.")
-            .setView(input)
-            .setPositiveButton("Найти") { _, _ -> openLink(input.text.toString()) }
+            .setTitle("Куда записывать")
+            .setItems(names) { _, i ->
+                Tracker.setCalendar(this, list[i])
+                refreshSettings()
+                toast("Календарь подключён")
+            }
+            .show()
+    }
+
+    private fun confirmDisconnect() {
+        if (Tracker.calId(this) <= 0) {
+            toast("Календарь не подключён")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Отключить календарь?")
+            .setMessage("Ежедневное событие цели будет удалено из календаря. Записи о прослушанных книгах останутся.")
+            .setPositiveButton("Отключить") { _, _ ->
+                Tracker.disconnect(this)
+                refreshSettings()
+            }
             .setNegativeButton("Отмена", null)
             .show()
     }
 
-    /** Открывает страницу по ссылке и сам запускает поиск глав, когда она загрузится. */
-    private fun openLink(raw: String) {
-        var url = Regex("https?://\\S+").find(raw)?.value ?: raw.trim()
-        if (url.isEmpty() || url.contains(' ') || !url.contains('.')) {
-            toast("Это не похоже на ссылку")
-            return
-        }
-        if (!url.startsWith("http")) url = "https://$url"
-        showCatalog()
-        val w = web ?: return
-        w.loadUrl(url)
-        autoToken++
-        autoMode = true
-        autoLeft = 2
-        val token = autoToken
-        toast("Открываю страницу и ищу аудио…")
-        h.postDelayed({ waitAndGrab(token, 0) }, 1500)
+    private fun askGoal() {
+        val input = EditText(this)
+        input.inputType = InputType.TYPE_CLASS_NUMBER
+        val cur = Tracker.goalMin(this)
+        input.setText((if (cur > 0) cur else 30).toString())
+        AlertDialog.Builder(this)
+            .setTitle("Читать минут в день")
+            .setMessage("0 — выключить цель")
+            .setView(input)
+            .setPositiveButton("Сохранить") { _, _ ->
+                val n = (input.text.toString().trim().toIntOrNull() ?: 0).coerceIn(0, 600)
+                Tracker.setGoal(this, n)
+                refreshSettings()
+                refreshShelf(true)
+                if (n > 0 && Tracker.calId(this) <= 0) {
+                    toast("Цель сохранена. Подключите календарь — тогда она появится в нём ежедневным событием")
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
     }
 
-    private fun waitAndGrab(token: Int, tries: Int) {
-        if (token != autoToken || isDestroyed) return
-        val w = web ?: return
-        if (w.progress < 100 && tries < 60) {
-            h.postDelayed({ waitAndGrab(token, tries + 1) }, 500)
-            return
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 3) {
+            val ok = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            val act = pendingAfterPerm
+            pendingAfterPerm = null
+            if (ok) act?.invoke() else toast("Без доступа к календарю запись невозможна")
         }
-        // Даём скриптам страницы пару секунд построить плеер
-        h.postDelayed({ if (token == autoToken && !isDestroyed) grabBook() }, 2000)
     }
 
     // ---------- полка ----------
@@ -549,20 +925,31 @@ class MainActivity : Activity() {
                 .append(DownloadService.isQueued(b.id)).append(';')
         }
         sb.append(DownloadService.lastError).append(playingId)
+            .append(Tracker.todaySeconds(this) / 60).append('/').append(Tracker.goalMin(this))
         val sig = sb.toString()
         if (!force && sig == shelfSig) return
         shelfSig = sig
 
         shelfList.removeAllViews()
+        val goal = Tracker.goalMin(this)
+        if (goal > 0) {
+            val mins = Tracker.todaySeconds(this) / 60
+            val g = label(
+                "Сегодня: $mins из $goal мин" + if (mins >= goal) " ✓ цель выполнена" else "",
+                14f, true
+            )
+            g.setPadding(0, 0, 0, dp(8))
+            shelfList.addView(g)
+        }
         val err = DownloadService.lastError
         if (err != null) {
-            val e = label("Ошибка загрузки — $err. Нажмите «Докачать»; если не помогло, откройте книгу в каталоге и скачайте заново.", 13f, false)
+            val e = label("Ошибка загрузки — $err. Нажмите «Докачать»; если не помогло, добавьте книгу заново через «Добавить книгу».", 13f, false)
             e.setTextColor(0xFFD9534F.toInt())
             e.setPadding(0, 0, 0, dp(8))
             shelfList.addView(e)
         }
         if (books.isEmpty()) {
-            val t = label("Полка пуста.\n\nОткройте «Каталог», найдите книгу, зайдите на её страницу и нажмите «Скачать книгу». После этого её можно слушать без интернета.", 15f, false)
+            val t = label("Полка пуста.\n\nОткройте «Добавить книгу», вставьте ссылку на страницу книги, отметьте нужные файлы и нажмите «Скачать выбранные». После этого книгу можно слушать без интернета.", 15f, false)
             t.setPadding(0, dp(24), 0, 0)
             shelfList.addView(t)
             return

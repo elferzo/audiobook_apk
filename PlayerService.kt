@@ -93,6 +93,7 @@ class PlayerService : Service() {
                 pause()
             }
             if (isPlaying()) {
+                book?.let { Tracker.tick(applicationContext, it) }
                 if (ticks % 5 == 0) savePos()
                 h.postDelayed(this, 1000)
             }
@@ -389,6 +390,7 @@ class PlayerService : Service() {
     }
 
     private fun savePos() {
+        Tracker.flush(applicationContext)
         val b = book ?: return
         if (mp == null) return
         b.savePos(index, position(), speed)
