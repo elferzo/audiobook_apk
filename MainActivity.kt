@@ -849,7 +849,7 @@ class MainActivity : Activity() {
         tr2.addView(button("Выйти") { confirmTasksLogout() }, LinearLayout.LayoutParams(0, WRAP, 1f))
         form.addView(tr2, LinearLayout.LayoutParams(MATCH, WRAP))
         val info3 = label(
-            "Каждое утро в выбранное время приложение ставит на сегодня одну задачу «Читать N минут» в Google Tasks. " +
+            "Каждое утро в выбранное время приложение ставит на сегодня одну задачу «читать N минут» в список «T» Google Tasks, а когда за день прослушано столько минут, сколько в цели, сама ставит на ней галочку. " +
                 "Если телефон без сети, задача появится позже: приложение повторит попытку. " +
                 "Нужен ключ типа «Приложение для ПК» из вашего проекта Google Cloud: вставьте содержимое " +
                 "credentials.json или token.json (с token.json вход выполнять не нужно).",
@@ -876,6 +876,7 @@ class MainActivity : Activity() {
             else -> "Подключено. Задача ставится утром"
         }
         btnTime.text = "Время: " + String.format("%02d:%02d", GTasks.hour(this), GTasks.minute(this))
+        Tracker.lastOk?.let { calStatus.text = calStatus.text.toString() + "\nпоследняя запись: $it" }
         val errs = ArrayList<String>()
         Tracker.lastError?.let { errs.add("Ошибка календаря: $it") }
         GTasks.lastError?.let { errs.add("Ошибка Google Tasks: $it") }

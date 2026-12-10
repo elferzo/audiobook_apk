@@ -10,6 +10,7 @@ import org.json.JSONObject
 import java.io.File
 import java.time.LocalDate
 import java.time.ZoneOffset
+import java.util.concurrent.ConcurrentHashMap
 
 class Cal(val id: Long, val name: String, val account: String)
 
@@ -23,13 +24,16 @@ class Cal(val id: Long, val name: String, val account: String)
 object Tracker {
 
     @Volatile var lastError: String? = null
+    @Volatile var lastOk: String? = null      // «последняя запись в календарь: …» для экрана настроек
 
     private const val DAY_MS = 24L * 60 * 60 * 1000
 
     private var day = ""
     private var secs = 0
     private var loaded = false
-    private val synced = HashMap<String, String>()
+    private val synced = ConcurrentHashMap<String, String>()
+    private val lastTry = HashMap<String, Long>()
+    private var lastDoneTry = 0L
     private var ensuredDay = ""
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("track", Context.MODE_PRIVATE)
@@ -121,13 +125,22 @@ object Tracker {
             ensuredDay = day
             GTasks.ensureTodayAsync(ctx)       // задача на сегодня, если утром её не удалось поставить
         }
-        if (calId(ctx) > 0 && synced[b.id] != day) {
-            synced[b.id] = day
+        // цель выполнена — ставим галочку на задаче в Google Tasks (при неудаче повторяем раз в минуту)
+        val goal = goalMin(ctx)
+        val nowMs = System.currentTimeMillis()
+        if (goal > 0 && secs >= goal * 60 && GTasks.connected(ctx) && !GTasks.doneToday(ctx) && nowMs - lastDoneTry > 60_000) {
+            lastDoneTry = nowMs
+            val app = ctx.applicationContext
+            Thread { GTasks.completeToday(app) }.start()
+        }
+        // событие книги; если не вышло — повтор через минуту, а не «до завтра»
+        if (calId(ctx) > 0 && synced[b.id] != day && nowMs - (lastTry[b.id] ?: 0L) > 60_000) {
+            lastTry[b.id] = nowMs
             val app = ctx.applicationContext
             val id = b.id
             val title = b.title
             val today = day
-            Thread { syncBook(app, id, title, today) }.start()
+            Thread { if (syncBook(app, id, title, today)) synced[id] = today }.start()
         }
     }
 
@@ -181,16 +194,16 @@ object Tracker {
     }
 
     /** Событие книги: создаётся в первый день прослушивания, потом растягивается до последнего дня. */
-    private fun syncBook(ctx: Context, bookId: String, title: String, today: String) {
+    private fun syncBook(ctx: Context, bookId: String, title: String, today: String): Boolean {
         try {
             if (!hasPerm(ctx)) {
                 lastError = "нет разрешения на доступ к календарю"
-                return
+                return false
             }
             val cal = calId(ctx)
-            if (cal <= 0) return
+            if (cal <= 0) return false
             val dir = Store.dirFor(ctx, bookId)
-            if (!dir.exists()) return
+            if (!dir.exists()) return false
             val f = File(dir, "cal.json")
             val o = if (f.exists()) JSONObject(f.readText()) else JSONObject()
             val oldCal = o.optLong("calId", 0)
@@ -198,28 +211,40 @@ object Tracker {
             val first = o.optString("first", "").ifEmpty { today }
             val last = o.optString("last", "")
 
-            val exists = eventId > 0 && oldCal == cal && eventExists(ctx, eventId)
-            if (exists && last == today) return
+            var exists = eventId > 0 && oldCal == cal && eventExists(ctx, eventId)
+            if (exists && last == today) {
+                lastError = null
+                return true
+            }
             if (eventId > 0 && oldCal != cal) deleteEvent(ctx, eventId)
 
             val startMs = utcMidnight(first)
             val endMs = utcMidnight(today) + DAY_MS      // конец у all-day события не включается
             if (exists) {
                 val v = ContentValues()
+                v.put(CalendarContract.Events.DTSTART, startMs)
                 v.put(CalendarContract.Events.DTEND, endMs)
-                ctx.contentResolver.update(eventUri(eventId), v, null, null)
-            } else {
+                v.put(CalendarContract.Events.ALL_DAY, 1)
+                v.put(CalendarContract.Events.EVENT_TIMEZONE, "UTC")
+                val n = ctx.contentResolver.update(eventUri(eventId), v, null, null)
+                if (n <= 0) exists = false              // не обновилось — создадим заново
+            }
+            if (!exists) {
                 eventId = insertAllDay(ctx, cal, calTitle(title), startMs, endMs, null)
                 if (eventId <= 0) {
                     lastError = "не удалось создать событие"
-                    return
+                    return false
                 }
             }
             o.put("calId", cal).put("eventId", eventId).put("first", first).put("last", today)
             Store.writeAtomic(f, o.toString())
             lastError = null
+            lastOk = String.format("%02d:%02d", java.time.LocalTime.now().hour, java.time.LocalTime.now().minute) +
+                " — " + calTitle(title)
+            return true
         } catch (e: Exception) {
             lastError = e.message ?: e.toString()
+            return false
         }
     }
 

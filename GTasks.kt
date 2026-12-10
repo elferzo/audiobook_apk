@@ -41,7 +41,10 @@ object GTasks {
     private const val SCOPE = "https://www.googleapis.com/auth/tasks"
     private const val AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
     private const val TOKEN_URL = "https://oauth2.googleapis.com/token"
-    private const val API = "https://tasks.googleapis.com/tasks/v1/lists/@default/tasks"
+    private const val LISTS = "https://tasks.googleapis.com/tasks/v1/users/@me/lists"
+    private const val LIST_TITLE = "T"      // задача кладётся в список с таким названием (латинская T)
+
+    private fun tasksUrl(listId: String) = "https://tasks.googleapis.com/tasks/v1/lists/$listId/tasks"
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("gtasks", Context.MODE_PRIVATE)
 
@@ -117,7 +120,7 @@ object GTasks {
         }
     }
 
-    fun taskTitle(goal: Int): String = "Читать $goal " + minutesWord(goal)
+    fun taskTitle(goal: Int): String = "читать $goal " + minutesWord(goal)
 
     fun nextMorningMillis(hour: Int, minute: Int, now: ZonedDateTime): Long {
         var t = now.toLocalDate().atTime(hour, minute).atZone(now.zone)
@@ -355,6 +358,51 @@ object GTasks {
 
     // ---------- задача на сегодня ----------
 
+    fun doneToday(ctx: Context): Boolean = prefs(ctx).getString("doneDay", "") == LocalDate.now().toString()
+
+    private fun sameTitle(a: String, b: String): Boolean {
+        // латинская T и похожая кириллическая Т считаются одной буквой
+        fun norm(x: String) = x.trim().lowercase().replace('\u0442', 't')
+        return norm(a) == norm(b)
+    }
+
+    /** Номер списка «T»: ищем по названию, если нет — создаём. Запоминаем. */
+    private fun listId(ctx: Context, tok: String): String {
+        val p = prefs(ctx)
+        val cached = p.getString("listId", "") ?: ""
+        if (cached.isNotEmpty()) return cached
+        val r = request("GET", "$LISTS?maxResults=100", null, null, tok)
+        if (r.first !in 200..299) throw IOException(apiError(r.first, r.second))
+        val items = JSONObject(r.second).optJSONArray("items")
+        var found = ""
+        if (items != null) {
+            for (i in 0 until items.length()) {
+                val it = items.getJSONObject(i)
+                if (sameTitle(it.optString("title"), LIST_TITLE)) {
+                    found = it.optString("id")
+                    break
+                }
+            }
+        }
+        if (found.isEmpty()) {
+            val c = request("POST", LISTS, JSONObject().put("title", LIST_TITLE).toString(), null, tok)
+            if (c.first !in 200..299) throw IOException(apiError(c.first, c.second))
+            found = JSONObject(c.second).optString("id")
+        }
+        if (found.isEmpty()) throw IOException("не удалось найти список «$LIST_TITLE»")
+        p.edit().putString("listId", found).apply()
+        return found
+    }
+
+    private fun taskBody(ctx: Context, id: String?, goal: Int, today: String, done: Boolean): String {
+        val o = JSONObject()
+        if (id != null) o.put("id", id)
+        o.put("title", taskTitle(goal)).put("due", "${today}T00:00:00.000Z").put("notes", "Аудиополка")
+        if (done) o.put("status", "completed")
+        return o.toString()
+    }
+
+
     fun ensureTodayAsync(ctx: Context) {
         if (!connected(ctx)) return
         val app = ctx.applicationContext
@@ -362,8 +410,8 @@ object GTasks {
     }
 
     /**
-     * Приводит Google Tasks в соответствие с настройкой: на сегодня ровно одна задача «Читать N минут».
-     * Возвращает false, если не получилось (нет сети и т. п.) — тогда нужен повтор.
+     * Приводит Google Tasks в соответствие с настройкой: на сегодня ровно одна задача «читать N минут»
+     * в списке «T». Возвращает false, если не получилось (нет сети и т. п.) — тогда нужен повтор.
      */
     @Synchronized
     fun ensureToday(ctx: Context): Boolean {
@@ -371,45 +419,90 @@ object GTasks {
         val p = prefs(ctx)
         val goal = Tracker.goalMin(ctx)
         val today = LocalDate.now().toString()
-        val id = p.getString("taskId", "") ?: ""
-        val day = p.getString("taskDay", "") ?: ""
-        val title = taskTitle(goal)
-        val due = "${today}T00:00:00.000Z"
         try {
             val tok = accessToken(ctx)
+            var id = p.getString("taskId", "") ?: ""
+            val day = p.getString("taskDay", "") ?: ""
+            val oldList = p.getString("taskList", "") ?: "@default"
+            val oldListId = if (oldList.isEmpty()) "@default" else oldList
 
             if (goal <= 0) {
                 if (id.isNotEmpty() && day == today) {
-                    val r = request("DELETE", "$API/$id", null, null, tok)
+                    val r = request("DELETE", "${tasksUrl(oldListId)}/$id", null, null, tok)
                     if (r.first !in 200..299 && r.first != 404) throw IOException(apiError(r.first, r.second))
                 }
-                p.edit().remove("taskId").remove("taskDay").remove("taskTitle").apply()
+                p.edit().remove("taskId").remove("taskDay").remove("taskTitle").remove("taskList").apply()
                 lastError = null
                 return true
             }
 
+            val lid = listId(ctx, tok)
+
+            // сегодняшняя задача лежит не в том списке (например, в «My Tasks») — переносим
+            if (id.isNotEmpty() && day == today && oldListId != lid) {
+                val r = request("DELETE", "${tasksUrl(oldListId)}/$id", null, null, tok)
+                if (r.first !in 200..299 && r.first != 404) throw IOException(apiError(r.first, r.second))
+                p.edit().remove("taskId").remove("taskDay").remove("taskTitle").remove("taskList").apply()
+                id = ""
+            }
+
+            val title = taskTitle(goal)
+            val done = doneToday(ctx)
             if (id.isNotEmpty() && day == today) {
                 if ((p.getString("taskTitle", "") ?: "") != title) {
-                    val body = JSONObject().put("id", id).put("title", title).put("due", due).toString()
-                    val r = request("PUT", "$API/$id", body, null, tok)
+                    val r = request("PUT", "${tasksUrl(lid)}/$id", taskBody(ctx, id, goal, today, done), null, tok)
                     if (r.first in 200..299) p.edit().putString("taskTitle", title).apply()
                     else if (r.first != 404) throw IOException(apiError(r.first, r.second))
                 }
-                lastError = null
-                return true
+            } else {
+                val r = request("POST", tasksUrl(lid), taskBody(ctx, null, goal, today, false), null, tok)
+                if (r.first == 404) p.edit().remove("listId").apply()     // список удалили — найдём заново в следующий раз
+                if (r.first !in 200..299) throw IOException(apiError(r.first, r.second))
+                val newId = JSONObject(r.second).optString("id")
+                if (newId.isEmpty()) throw IOException("Google Tasks не вернул номер задачи")
+                p.edit().putString("taskId", newId).putString("taskDay", today).putString("taskTitle", title)
+                    .putString("taskList", lid).apply()
             }
-
-            val body = JSONObject().put("title", title).put("due", due).put("notes", "Аудиополка").toString()
-            val r = request("POST", API, body, null, tok)
-            if (r.first !in 200..299) throw IOException(apiError(r.first, r.second))
-            val newId = JSONObject(r.second).optString("id")
-            if (newId.isEmpty()) throw IOException("Google Tasks не вернул номер задачи")
-            p.edit().putString("taskId", newId).putString("taskDay", today).putString("taskTitle", title).apply()
             lastError = null
+
+            // цель уже выполнена, а галочка ещё не поставлена
+            if (p.getString("wantDone", "") == today && !done) pushDone(ctx)
             return true
         } catch (e: Exception) {
             lastError = e.message ?: e.toString()
             return false
+        }
+    }
+
+    /** Ставит галочку на сегодняшней задаче. Вызывает ensureToday, если задачи ещё нет. */
+    @Synchronized
+    fun completeToday(ctx: Context): Boolean {
+        if (!connected(ctx)) return true
+        val p = prefs(ctx)
+        val today = LocalDate.now().toString()
+        if (doneToday(ctx)) return true
+        p.edit().putString("wantDone", today).apply()
+        if (!ensureToday(ctx)) return false
+        return doneToday(ctx)
+    }
+
+    private fun pushDone(ctx: Context) {
+        val p = prefs(ctx)
+        val today = LocalDate.now().toString()
+        val id = p.getString("taskId", "") ?: ""
+        val goal = Tracker.goalMin(ctx)
+        if (id.isEmpty() || goal <= 0) return
+        val lid = p.getString("taskList", "") ?: ""
+        if (lid.isEmpty()) return
+        val tok = accessToken(ctx)
+        val r = request("PUT", "${tasksUrl(lid)}/$id", taskBody(ctx, id, goal, today, true), null, tok)
+        if (r.first in 200..299) {
+            p.edit().putString("doneDay", today).apply()
+        } else if (r.first == 404) {
+            p.edit().remove("taskId").remove("taskDay").remove("taskTitle").apply()   // задачу удалили руками
+            throw IOException(apiError(r.first, r.second))
+        } else {
+            throw IOException(apiError(r.first, r.second))
         }
     }
 
