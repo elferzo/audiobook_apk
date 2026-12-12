@@ -474,6 +474,27 @@ object GTasks {
         }
     }
 
+    /** Проверка по кнопке: пробует поставить задачу прямо сейчас и рассказывает, что получилось. */
+    fun check(ctx: Context): String {
+        val p = prefs(ctx)
+        val sb = StringBuilder()
+        sb.append("Ключ: ").append(if (hasKey(ctx)) "есть" else "НЕТ").append('\n')
+        sb.append("Вход в Google: ").append(if (connected(ctx)) "выполнен" else "НЕ выполнен").append('\n')
+        val goal = Tracker.goalMin(ctx)
+        sb.append("Цель: ").append(if (goal > 0) "$goal мин" else "не задана").append('\n')
+        if (!connected(ctx) || goal <= 0) return sb.toString()
+        val ok = ensureToday(ctx)
+        if (ok) {
+            sb.append("Список «T»: найден\n")
+            sb.append("Задача на сегодня: ").append(p.getString("taskTitle", "")).append('\n')
+            sb.append("Галочка: ").append(if (doneToday(ctx)) "стоит" else "не стоит (прослушано ")
+                .append(if (doneToday(ctx)) "" else (Tracker.todaySeconds(ctx) / 60).toString() + " мин)")
+        } else {
+            sb.append("Не получилось: ").append(lastError ?: "причина неизвестна")
+        }
+        return sb.toString()
+    }
+
     /** Ставит галочку на сегодняшней задаче. Вызывает ensureToday, если задачи ещё нет. */
     @Synchronized
     fun completeToday(ctx: Context): Boolean {

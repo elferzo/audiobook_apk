@@ -817,6 +817,7 @@ class MainActivity : Activity() {
         row.addView(button("Выбрать календарь") { pickCalendar() }, LinearLayout.LayoutParams(0, WRAP, 1f))
         row.addView(button("Отключить") { confirmDisconnect() }, LinearLayout.LayoutParams(0, WRAP, 1f))
         form.addView(row, LinearLayout.LayoutParams(MATCH, WRAP))
+        form.addView(button("Проверить календарь") { checkCalendar() }, LinearLayout.LayoutParams(MATCH, WRAP))
         val info = label(
             "Прослушивание записывается в календарь на телефоне — он синхронизируется с Google Календарём, " +
                 "а запись работает и без интернета. На каждую книгу создаётся одно событие вида " +
@@ -850,6 +851,7 @@ class MainActivity : Activity() {
         tr2.addView(btnTime, LinearLayout.LayoutParams(0, WRAP, 1f))
         tr2.addView(button("Выйти") { confirmTasksLogout() }, LinearLayout.LayoutParams(0, WRAP, 1f))
         form.addView(tr2, LinearLayout.LayoutParams(MATCH, WRAP))
+        form.addView(button("Проверить задачу") { checkTasks() }, LinearLayout.LayoutParams(MATCH, WRAP))
         val info3 = label(
             "Каждое утро в выбранное время приложение ставит на сегодня одну задачу «читать N минут» в список «T» Google Tasks, а когда за день прослушано столько минут, сколько в цели, сама ставит на ней галочку. " +
                 "Если телефон без сети, задача появится позже: приложение повторит попытку. " +
@@ -1051,6 +1053,25 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("Отмена", null)
             .show()
+    }
+
+    private fun showReport(title: String, text: String) {
+        runOnUiThread {
+            android.app.AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("Ок", null).show()
+            refreshSettings()
+        }
+    }
+
+    private fun checkCalendar() {
+        val id = prefs().getString("last", null)
+        val b = if (id != null) Store.load(this, id) else null
+        val app = applicationContext
+        Thread { showReport("Календарь", Tracker.check(app, b?.id, b?.title)) }.start()
+    }
+
+    private fun checkTasks() {
+        val app = applicationContext
+        Thread { showReport("Задача в Google Tasks", GTasks.check(app)) }.start()
     }
 
     private fun loginGoogle() {

@@ -248,6 +248,34 @@ object Tracker {
         }
     }
 
+    /** Проверка по кнопке: что выбрано, есть ли разрешение, получается ли записать событие прямо сейчас. */
+    fun check(ctx: Context, bookId: String?, title: String?): String {
+        val sb = StringBuilder()
+        sb.append("Разрешение на календарь: ").append(if (hasPerm(ctx)) "есть" else "НЕТ").append('\n')
+        val id = calId(ctx)
+        sb.append("Календарь: ").append(if (id > 0) calName(ctx) else "не выбран").append('\n')
+        if (id > 0 && hasPerm(ctx)) {
+            val ok = calendars(ctx).any { it.id == id }
+            if (!ok) sb.append("Выбранного календаря на телефоне больше нет — выберите заново\n")
+        }
+        sb.append("Прослушано сегодня: ").append(todaySeconds(ctx) / 60).append(" мин из ").append(goalMin(ctx)).append('\n')
+        if (bookId == null || title == null) {
+            sb.append("Книга: ещё ничего не играло")
+            return sb.toString()
+        }
+        sb.append("Книга: ").append(calTitle(title)).append('\n')
+        if (id <= 0 || !hasPerm(ctx)) return sb.toString()
+        val today = LocalDate.now().toString()
+        val ok = syncBook(ctx, bookId, title, today)
+        if (ok) {
+            val o = try { JSONObject(File(Store.dirFor(ctx, bookId), "cal.json").readText()) } catch (e: Exception) { JSONObject() }
+            sb.append("Событие есть: ").append(o.optString("first")).append(" — ").append(o.optString("last"))
+        } else {
+            sb.append("Событие создать не вышло: ").append(lastError ?: "причина неизвестна")
+        }
+        return sb.toString()
+    }
+
     /**
      * Раньше цель записывалась в календарь ежедневным повторяющимся событием. Теперь это задача
      * Google Tasks (см. GTasks), поэтому старое событие убираем из календаря целиком.
