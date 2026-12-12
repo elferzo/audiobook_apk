@@ -93,7 +93,7 @@ class PlayerService : Service() {
                 pause()
             }
             if (isPlaying()) {
-                book?.let { Tracker.tick(applicationContext, it) }
+                book?.let { Tracker.tick(applicationContext, it); LibraryHook.onTick(applicationContext, it) }
                 if (ticks % 5 == 0) savePos()
                 h.postDelayed(this, 1000)
             }
@@ -379,6 +379,7 @@ class PlayerService : Service() {
         when {
             last -> {
                 seekTo(0)
+                LibraryHook.onFinished(applicationContext, b)
                 toast("Книга закончилась")
             }
             b.isDone(index + 1) -> load(index + 1, 0, true)

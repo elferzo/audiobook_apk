@@ -14,6 +14,7 @@ cp Store.kt "$SRC/"
 cp Tracker.kt "$SRC/"
 cp GTasks.kt "$SRC/"
 cp MorningReceiver.kt "$SRC/"
+cp LibraryHook.kt "$SRC/"
 
 cp AndroidManifest.xml app/src/main/
 cp ic_launcher.xml app/src/main/res/drawable/

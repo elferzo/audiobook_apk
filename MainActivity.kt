@@ -72,6 +72,7 @@ class MainActivity : Activity() {
     private lateinit var goalStatus: TextView
     private lateinit var calError: TextView
     private lateinit var tasksStatus: TextView
+    private lateinit var libStatus: TextView
     private lateinit var btnTime: Button
     private var pendingAfterPerm: (() -> Unit)? = null
     private lateinit var shelfScroll: ScrollView
@@ -194,6 +195,7 @@ class MainActivity : Activity() {
         Tracker.syncGoal(this)            // убирает старое повторяющееся событие цели из календаря
         GTasks.reschedule(this)
         GTasks.ensureTodayAsync(this)
+        LibraryHook.flush(this)           // события «Виртуальной библиотеки», накопленные без сети
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -858,6 +860,25 @@ class MainActivity : Activity() {
         info3.setPadding(0, dp(6), 0, dp(16))
         form.addView(info3)
 
+        form.addView(label("Виртуальная библиотека", 16f, true))
+        libStatus = label("", 14f, false)
+        libStatus.setPadding(0, dp(4), 0, dp(4))
+        form.addView(libStatus)
+        val lr1 = LinearLayout(this)
+        lr1.orientation = LinearLayout.HORIZONTAL
+        lr1.addView(button("Адрес и токен") { askLibrary() }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        lr1.addView(button("Проверить") { testLibrary() }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        form.addView(lr1, LinearLayout.LayoutParams(MATCH, WRAP))
+        form.addView(button("Отправить полку в библиотеку") { sendShelfToLibrary() }, LinearLayout.LayoutParams(MATCH, WRAP))
+        val info4 = label(
+            "Начатая книга ложится в библиотеке на читальный стол, дослушанная встаёт в шкаф с датой. " +
+                "Токен создаётся в кабинете библиотеки: вкладка «Кабинет» → «Аудиополка». " +
+                "Без сети события ждут в очереди и уходят позже.",
+            12f, false
+        )
+        info4.setPadding(0, dp(6), 0, dp(16))
+        form.addView(info4)
+
         calError = label("", 13f, false)
         calError.setTextColor(0xFFD9534F.toInt())
         form.addView(calError)
@@ -877,10 +898,66 @@ class MainActivity : Activity() {
         }
         btnTime.text = "Время: " + String.format("%02d:%02d", GTasks.hour(this), GTasks.minute(this))
         Tracker.lastOk?.let { calStatus.text = calStatus.text.toString() + "\nпоследняя запись: $it" }
+        libStatus.text = when {
+            !LibraryHook.configured(this) -> "Не подключена"
+            LibraryHook.owner != null -> "Подключена: ${LibraryHook.owner}"
+            else -> "Адрес: " + LibraryHook.url(this)
+        } + (if (LibraryHook.queued(this) > 0) "\nв очереди событий: ${LibraryHook.queued(this)}" else "") +
+            (LibraryHook.lastOk?.let { "\nпоследняя отправка: $it" } ?: "")
         val errs = ArrayList<String>()
+        LibraryHook.lastError?.let { errs.add("Библиотека: $it") }
         Tracker.lastError?.let { errs.add("Ошибка календаря: $it") }
         GTasks.lastError?.let { errs.add("Ошибка Google Tasks: $it") }
         calError.text = errs.joinToString("\n")
+    }
+
+    private fun askLibrary() {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(16), dp(4), dp(16), 0)
+        val urlIn = EditText(this)
+        urlIn.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        urlIn.hint = "http://178.208.86.99:8085"
+        urlIn.setText(LibraryHook.url(this).ifEmpty { "http://178.208.86.99:8085" })
+        val tokIn = EditText(this)
+        tokIn.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        tokIn.hint = "vl_…"
+        tokIn.setText(LibraryHook.token(this))
+        box.addView(label("Адрес библиотеки", 13f, true))
+        box.addView(urlIn)
+        box.addView(label("Токен из кабинета", 13f, true))
+        box.addView(tokIn)
+        AlertDialog.Builder(this)
+            .setTitle("Виртуальная библиотека")
+            .setView(box)
+            .setPositiveButton("Сохранить") { _, _ ->
+                LibraryHook.save(this, urlIn.text.toString(), tokIn.text.toString())
+                refreshSettings()
+                testLibrary()
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun testLibrary() {
+        if (!LibraryHook.configured(this)) {
+            toast("Сначала укажите адрес и токен")
+            return
+        }
+        LibraryHook.test(this) { _, msg -> runOnUiThread { toast(msg); refreshSettings() } }
+    }
+
+    private fun sendShelfToLibrary() {
+        if (!LibraryHook.configured(this)) {
+            toast("Сначала укажите адрес и токен")
+            return
+        }
+        LibraryHook.sendShelf(this) { n ->
+            runOnUiThread {
+                toast(if (n > 0) "Отправлено книг: $n" else "Новых начатых книг нет")
+                refreshSettings()
+            }
+        }
     }
 
     private fun pickCalendar() {
