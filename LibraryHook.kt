@@ -209,6 +209,85 @@ object LibraryHook {
         }
     }
 
+    // ---------- задача «читать N минут» через сервер ----------
+
+    @Volatile var tasksStatus: String? = null      // no_key | no_goal | waiting | created | done
+    @Volatile var tasksError: String? = null
+    private var lastTasksPush = 0L
+
+    /** Задачу в Google Tasks ставит сервер библиотеки (телефон до Google может не дотянуться без VPN). */
+    fun tasksViaServer(ctx: Context): Boolean = configured(ctx) && prefs(ctx).getBoolean("tasksViaServer", true)
+
+    fun setTasksViaServer(ctx: Context, on: Boolean) {
+        prefs(ctx).edit().putBoolean("tasksViaServer", on).apply()
+    }
+
+    /**
+     * Сообщает серверу цель, время и прослушанные сегодня секунды. Сервер ставит утреннюю задачу
+     * и отмечает её, когда цель выполнена. Без force — не чаще раза в минуту.
+     * Возвращает true, если сервер принял и ошибки нет.
+     */
+    private val tasksLock = Any()
+
+    fun pushTasksNow(ctx: Context, listenedSec: Int?, force: Boolean, testNow: Boolean = false): Boolean =
+        synchronized(tasksLock) { pushTasksLocked(ctx, listenedSec, force, testNow) }
+
+    private fun pushTasksLocked(ctx: Context, listenedSec: Int?, force: Boolean, testNow: Boolean): Boolean {
+        if (!tasksViaServer(ctx)) return true
+        val t = System.currentTimeMillis()
+        if (!force && t - lastTasksPush < 55_000) return true
+        lastTasksPush = t
+        return try {
+            val tz = java.util.TimeZone.getDefault().getOffset(t) / 60000
+            val o = JSONObject()
+                .put("goalMin", Tracker.goalMin(ctx))
+                .put("hour", GTasks.hour(ctx))
+                .put("minute", GTasks.minute(ctx))
+                .put("tzOffsetMin", tz)
+                .put("day", LocalDate.now().toString())
+            if (listenedSec != null) o.put("listenedSec", listenedSec)
+            if (testNow) o.put("force", true)
+            val (code, body) = request(ctx, "POST", "/api/hooks/tasks/state", o.toString())
+            if (code == 200) {
+                val r = JSONObject(body)
+                tasksStatus = r.optString("status")
+                val err = r.optString("error")
+                tasksError = err.ifEmpty { null }
+                err.isEmpty()
+            } else if (code == 401) {
+                tasksError = "токен библиотеки не подходит"
+                false
+            } else {
+                tasksError = "сервер библиотеки ответил $code"
+                false
+            }
+        } catch (e: Exception) {
+            tasksError = "нет связи с сервером библиотеки, повторю позже"
+            false
+        }
+    }
+
+    fun pushTasks(ctx: Context, listenedSec: Int?, force: Boolean) {
+        if (!tasksViaServer(ctx)) return
+        val app = ctx.applicationContext
+        io.execute { pushTasksNow(app, listenedSec, force) }
+    }
+
+    /** Отправляет ключи Google (client_id, client_secret, refresh_token) на сервер. Возвращает null или текст ошибки. */
+    fun sendGoogleKey(ctx: Context, raw: String): String? {
+        val k = GTasks.parseKey(raw) ?: return "не удалось разобрать ключ"
+        if (k[2].isEmpty()) return "в ключе нет refresh_token: нужен файл token.json, который делает get_tasks_token.py"
+        return try {
+            val o = JSONObject().put("client_id", k[0]).put("client_secret", k[1]).put("refresh_token", k[2])
+            val (code, body) = request(ctx, "PUT", "/api/hooks/tasks/google", o.toString())
+            if (code == 200) null
+            else if (code == 401) "токен библиотеки не подходит"
+            else "сервер ответил $code: " + body.take(100)
+        } catch (e: Exception) {
+            "нет связи с сервером библиотеки"
+        }
+    }
+
     /** Проверка адреса и токена из настроек. */
     fun test(ctx: Context, callback: (Boolean, String) -> Unit) {
         val app = ctx.applicationContext

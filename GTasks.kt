@@ -55,6 +55,9 @@ object GTasks {
         return !p.getString("clientId", "").isNullOrEmpty() && !p.getString("clientSecret", "").isNullOrEmpty()
     }
 
+    /** Задачу ведёт сервер библиотеки, а не телефон. */
+    fun serverMode(ctx: Context): Boolean = LibraryHook.tasksViaServer(ctx)
+
     fun connected(ctx: Context): Boolean = !prefs(ctx).getString("refresh", "").isNullOrEmpty()
 
     fun hour(ctx: Context): Int = prefs(ctx).getInt("hour", 7)
@@ -266,7 +269,9 @@ object GTasks {
                 reschedule(app)
                 ensureToday(app)       // сразу ставим сегодняшнюю задачу, ошибка (если будет) покажется в настройках
             } catch (e: Exception) {
-                err = e.message ?: e.toString()
+                err = if (e is java.net.UnknownHostException)
+                    "нет доступа к Google из приложения (не находится ${e.message}). Проверьте VPN для «Аудиополки» кнопкой «Проверить задачу»"
+                else e.message ?: e.toString()
             } finally {
                 try {
                     server.close()
@@ -404,6 +409,10 @@ object GTasks {
 
 
     fun ensureTodayAsync(ctx: Context) {
+        if (serverMode(ctx)) {
+            LibraryHook.pushTasks(ctx, Tracker.todaySeconds(ctx), true)
+            return
+        }
         if (!connected(ctx)) return
         val app = ctx.applicationContext
         Thread { ensureToday(app) }.start()
@@ -415,6 +424,7 @@ object GTasks {
      */
     @Synchronized
     fun ensureToday(ctx: Context): Boolean {
+        if (serverMode(ctx)) return LibraryHook.pushTasksNow(ctx, Tracker.todaySeconds(ctx), true)
         if (!connected(ctx)) return true
         val p = prefs(ctx)
         val goal = Tracker.goalMin(ctx)
@@ -474,10 +484,50 @@ object GTasks {
         }
     }
 
+    /** Куда доходит сеть: разрешение имён Google и пробный запрос. */
+    fun netReport(): String {
+        val sb = StringBuilder()
+        for (h in listOf("oauth2.googleapis.com", "tasks.googleapis.com", "accounts.google.com")) {
+            sb.append(h).append(": ")
+            try {
+                val ips = InetAddress.getAllByName(h)
+                sb.append(ips.first().hostAddress)
+                try {
+                    val c = URL("https://$h/").openConnection() as HttpURLConnection
+                    c.connectTimeout = 7000
+                    c.readTimeout = 7000
+                    val code = c.responseCode
+                    c.disconnect()
+                    sb.append(" — отвечает (").append(code).append(")")
+                } catch (e: Exception) {
+                    sb.append(" — адрес есть, но соединение не вышло: ").append(e.javaClass.simpleName)
+                }
+            } catch (e: Exception) {
+                sb.append("не находится (DNS)")
+            }
+            sb.append('\n')
+        }
+        return sb.toString()
+    }
+
     /** Проверка по кнопке: пробует поставить задачу прямо сейчас и рассказывает, что получилось. */
     fun check(ctx: Context): String {
+        if (serverMode(ctx)) {
+            val ok = LibraryHook.pushTasksNow(ctx, Tracker.todaySeconds(ctx), true, true)
+            val st = when (LibraryHook.tasksStatus) {
+                "no_key" -> "ключи Google на сервере не загружены (кнопка «Ключ Google»)"
+                "no_goal" -> "цель не задана"
+                "waiting" -> "задача ещё не поставлена"
+                "created" -> "задача на сегодня поставлена"
+                "done" -> "цель выполнена, галочка стоит"
+                else -> "нет ответа"
+            }
+            return "Задачу ведёт сервер библиотеки.\nЦель: ${Tracker.goalMin(ctx)} мин\nПрослушано сегодня: ${Tracker.todaySeconds(ctx) / 60} мин\n" +
+                "Состояние: $st" + if (!ok) "\nОшибка: " + (LibraryHook.tasksError ?: "неизвестна") else ""
+        }
         val p = prefs(ctx)
         val sb = StringBuilder()
+        sb.append("Сеть:\n").append(netReport()).append('\n')
         sb.append("Ключ: ").append(if (hasKey(ctx)) "есть" else "НЕТ").append('\n')
         sb.append("Вход в Google: ").append(if (connected(ctx)) "выполнен" else "НЕ выполнен").append('\n')
         val goal = Tracker.goalMin(ctx)
@@ -498,6 +548,7 @@ object GTasks {
     /** Ставит галочку на сегодняшней задаче. Вызывает ensureToday, если задачи ещё нет. */
     @Synchronized
     fun completeToday(ctx: Context): Boolean {
+        if (serverMode(ctx)) return LibraryHook.pushTasksNow(ctx, Tracker.todaySeconds(ctx), true)
         if (!connected(ctx)) return true
         val p = prefs(ctx)
         val today = LocalDate.now().toString()
@@ -555,6 +606,11 @@ object GTasks {
     /** Утренний будильник есть, только если вход выполнен и цель задана. */
     fun reschedule(ctx: Context) {
         val app = ctx.applicationContext
+        if (serverMode(app)) {
+            cancelAlarm(app)
+            LibraryHook.pushTasks(app, Tracker.todaySeconds(app), true)
+            return
+        }
         if (connected(app) && Tracker.goalMin(app) > 0) {
             setAlarm(app, nextMorningMillis(hour(app), minute(app), ZonedDateTime.now()))
         } else {
@@ -565,6 +621,10 @@ object GTasks {
     /** Сработал утренний будильник. Сначала страховочный повтор через 30 минут, потом работа. */
     fun runMorning(ctx: Context) {
         val app = ctx.applicationContext
+        if (serverMode(app)) {
+            cancelAlarm(app)
+            return
+        }
         if (!connected(app) || Tracker.goalMin(app) <= 0) {
             cancelAlarm(app)
             return
@@ -576,6 +636,11 @@ object GTasks {
     /** После перезагрузки телефона или обновления приложения. */
     fun catchUp(ctx: Context) {
         val app = ctx.applicationContext
+        if (serverMode(app)) {
+            cancelAlarm(app)
+            LibraryHook.pushTasks(app, Tracker.todaySeconds(app), true)
+            return
+        }
         if (!connected(app) || Tracker.goalMin(app) <= 0) {
             cancelAlarm(app)
             return

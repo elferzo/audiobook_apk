@@ -852,8 +852,9 @@ class MainActivity : Activity() {
         tr2.addView(button("Выйти") { confirmTasksLogout() }, LinearLayout.LayoutParams(0, WRAP, 1f))
         form.addView(tr2, LinearLayout.LayoutParams(MATCH, WRAP))
         form.addView(button("Проверить задачу") { checkTasks() }, LinearLayout.LayoutParams(MATCH, WRAP))
+        form.addView(button("Режим: сервер библиотеки / напрямую") { toggleTasksMode() }, LinearLayout.LayoutParams(MATCH, WRAP))
         val info3 = label(
-            "Каждое утро в выбранное время приложение ставит на сегодня одну задачу «читать N минут» в список «T» Google Tasks, а когда за день прослушано столько минут, сколько в цели, сама ставит на ней галочку. " +
+            "Задачу каждое утро ставит сервер библиотеки (если она подключена) или приложение напрямую: она ставится на сегодня одну задачу «читать N минут» в список «T» Google Tasks, а когда за день прослушано столько минут, сколько в цели, сама ставит на ней галочку. " +
                 "Если телефон без сети, задача появится позже: приложение повторит попытку. " +
                 "Нужен ключ типа «Приложение для ПК» из вашего проекта Google Cloud: вставьте содержимое " +
                 "credentials.json или token.json (с token.json вход выполнять не нужно).",
@@ -892,7 +893,14 @@ class MainActivity : Activity() {
         calStatus.text = if (Tracker.calId(this) > 0) "Подключён: " + Tracker.calName(this) else "Не подключён"
         val g = Tracker.goalMin(this)
         goalStatus.text = if (g > 0) "Цель: читать $g мин в день" else "Цель не задана"
-        tasksStatus.text = when {
+        tasksStatus.text = if (GTasks.serverMode(this)) when (LibraryHook.tasksStatus) {
+            "no_key" -> "Через сервер библиотеки. Ключи Google не загружены: нажмите «Ключ Google»"
+            "no_goal" -> "Через сервер библиотеки. Цель не задана"
+            "waiting" -> "Через сервер библиотеки. Задачу поставит сервер в " + String.format("%02d:%02d", GTasks.hour(this), GTasks.minute(this))
+            "created" -> "Через сервер библиотеки. Задача на сегодня поставлена"
+            "done" -> "Через сервер библиотеки. Цель выполнена, галочка стоит"
+            else -> "Через сервер библиотеки. Нажмите «Проверить задачу»"
+        } else when {
             !GTasks.hasKey(this) -> "Не подключено: сначала введите ключ Google"
             !GTasks.connected(this) -> "Ключ введён. Нажмите «Войти в Google»"
             GTasks.todayTaskCreated(this) -> "Подключено. Задача на сегодня поставлена"
@@ -909,7 +917,8 @@ class MainActivity : Activity() {
         val errs = ArrayList<String>()
         LibraryHook.lastError?.let { errs.add("Библиотека: $it") }
         Tracker.lastError?.let { errs.add("Ошибка календаря: $it") }
-        GTasks.lastError?.let { errs.add("Ошибка Google Tasks: $it") }
+        if (GTasks.serverMode(this)) LibraryHook.tasksError?.let { errs.add("Задача через сервер: $it") }
+        else GTasks.lastError?.let { errs.add("Ошибка Google Tasks: $it") }
         calError.text = errs.joinToString("\n")
     }
 
@@ -1025,7 +1034,7 @@ class MainActivity : Activity() {
                 Tracker.setGoal(this, n)
                 refreshSettings()
                 refreshShelf(true)
-                if (n > 0 && !GTasks.connected(this)) {
+                if (n > 0 && !GTasks.serverMode(this) && !GTasks.connected(this)) {
                     toast("Цель сохранена. Подключите Google Tasks — тогда она будет ставиться задачей каждое утро")
                 }
             }
@@ -1044,7 +1053,18 @@ class MainActivity : Activity() {
             .setTitle("Ключ Google")
             .setView(input)
             .setPositiveButton("Сохранить") { _, _ ->
-                if (GTasks.saveKey(this, input.text.toString())) {
+                if (GTasks.serverMode(this)) {
+                    val text = input.text.toString()
+                    toast("Отправляю ключ на сервер…")
+                    Thread {
+                        val err = LibraryHook.sendGoogleKey(applicationContext, text)
+                        if (err == null) LibraryHook.pushTasksNow(applicationContext, Tracker.todaySeconds(applicationContext), true, true)
+                        runOnUiThread {
+                            toast(if (err == null) "Ключ отправлен на сервер" else "Не вышло: $err")
+                            refreshSettings()
+                        }
+                    }.start()
+                } else if (GTasks.saveKey(this, input.text.toString())) {
                     toast(if (GTasks.connected(this)) "Ключ сохранён, вход выполнен" else "Ключ сохранён. Теперь «Войти в Google»")
                 } else {
                     toast("Не удалось разобрать ключ")
@@ -1062,6 +1082,18 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun toggleTasksMode() {
+        if (!LibraryHook.configured(this)) {
+            toast("Сначала подключите библиотеку: адрес и токен")
+            return
+        }
+        val on = !LibraryHook.tasksViaServer(this)
+        LibraryHook.setTasksViaServer(this, on)
+        GTasks.reschedule(this)
+        toast(if (on) "Задачу ведёт сервер библиотеки" else "Задача ставится с телефона напрямую (нужен доступ к Google)")
+        refreshSettings()
+    }
+
     private fun checkCalendar() {
         val id = prefs().getString("last", null)
         val b = if (id != null) Store.load(this, id) else null
@@ -1075,6 +1107,10 @@ class MainActivity : Activity() {
     }
 
     private fun loginGoogle() {
+        if (GTasks.serverMode(this)) {
+            toast("Задачу ведёт сервер библиотеки: вход на телефоне не нужен. Нажмите «Ключ Google» и вставьте token.json")
+            return
+        }
         if (!GTasks.hasKey(this)) {
             toast("Сначала введите ключ Google")
             return

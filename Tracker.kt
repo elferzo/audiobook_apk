@@ -121,14 +121,18 @@ object Tracker {
     fun tick(ctx: Context, b: Book) {
         load(ctx)
         secs++
-        if (ensuredDay != day && GTasks.connected(ctx)) {
+        if (GTasks.serverMode(ctx)) {
+            // сервер получает прослушанные секунды раз в минуту и сразу, когда цель выполнена
+            val g = goalMin(ctx)
+            if (g > 0 && (secs % 60 == 0 || secs == g * 60)) LibraryHook.pushTasks(ctx, secs, secs == g * 60)
+        } else if (ensuredDay != day && GTasks.connected(ctx)) {
             ensuredDay = day
             GTasks.ensureTodayAsync(ctx)       // задача на сегодня, если утром её не удалось поставить
         }
         // цель выполнена — ставим галочку на задаче в Google Tasks (при неудаче повторяем раз в минуту)
         val goal = goalMin(ctx)
         val nowMs = System.currentTimeMillis()
-        if (goal > 0 && secs >= goal * 60 && GTasks.connected(ctx) && !GTasks.doneToday(ctx) && nowMs - lastDoneTry > 60_000) {
+        if (goal > 0 && secs >= goal * 60 && !GTasks.serverMode(ctx) && GTasks.connected(ctx) && !GTasks.doneToday(ctx) && nowMs - lastDoneTry > 60_000) {
             lastDoneTry = nowMs
             val app = ctx.applicationContext
             Thread { GTasks.completeToday(app) }.start()
