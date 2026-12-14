@@ -31,7 +31,7 @@ import java.util.concurrent.Executors
  * Вкладка «Стратегия»: стратегии чтения из журнала «Виртуальной библиотеки».
  *
  *  - запрос к Claude прямо из приложения — ответ показывается здесь и записывается в журнал библиотеки;
- *  - нажатие на книгу — приложение само ищет её страницу на «Книге в ухе» и предлагает выбрать нужную;
+ *  - нажатие на книгу — приложение ищет её на «Книге в ухе» и по всему интернету (Bing, DuckDuckGo) и предлагает выбрать сайт;
  *  - выбранная страница открывается в «Добавить книгу»: дальше как обычно — файлы, «Скачать выбранные», «Моя полка».
  */
 class StrategyTab(
@@ -292,7 +292,7 @@ class StrategyTab(
         return fromHtml(sb.toString())
     }
 
-    // ---------- поиск аудиокниги на «Книге в ухе» ----------
+    // ---------- поиск аудиокниги: «Книга в ухе» и другие сайты ----------
 
     private fun disposeSearch() {
         val w = searchView ?: return
@@ -316,32 +316,85 @@ class StrategyTab(
                 .setTitle(title)
                 .setMessage("Страница аудиокниги уже найдена:\n$found")
                 .setPositiveButton("Открыть и выбрать файлы") { _, _ -> openPage(found) }
-                .setNeutralButton("Искать заново") { _, _ -> search(b, true) }
+                .setNeutralButton("Искать заново") { _, _ -> search(b) }
                 .setNegativeButton("Отмена", null)
                 .show()
             return
         }
-        search(b, true)
+        search(b)
     }
 
-    private fun queryOf(b: JSONObject, withAuthor: Boolean): String {
-        val surname = b.optString("author").split(Regex("[\\s,]+")).lastOrNull { it.length > 1 } ?: ""
-        return if (withAuthor && surname.isNotBlank()) "${b.optString("title")} $surname" else b.optString("title")
+    private fun surnameOf(b: JSONObject): String =
+        b.optString("author").split(Regex("[\\s,.]+")).lastOrNull { it.length > 1 } ?: ""
+
+    /** Источники поиска по очереди: «Книга в ухе» (её страницы точно читаются), затем поисковики по всему интернету. */
+    private fun sources(b: JSONObject): List<Pair<String, String>> {
+        val title = b.optString("title")
+        val sur = surnameOf(b)
+        val q = listOf(title, sur).filter { it.isNotBlank() }.joinToString(" ")
+        val web = Uri.encode("$q аудиокнига слушать онлайн")
+        return listOf(
+            "«Книга в ухе»" to "https://knigavuhe.org/search/?q=" + Uri.encode(q),
+            "«Книга в ухе»" to "https://knigavuhe.org/search/?q=" + Uri.encode(title),
+            "интернет (Bing)" to "https://www.bing.com/search?setlang=ru&cc=ru&q=$web",
+            "интернет (DuckDuckGo)" to "https://html.duckduckgo.com/html/?kl=ru-ru&q=$web"
+        )
     }
 
-    private fun search(b: JSONObject, withAuthor: Boolean) {
+    private fun search(b: JSONObject) {
         searchToken++
         val token = searchToken
         disposeSearch()
-        val q = queryOf(b, withAuthor)
-        val url = "https://knigavuhe.org/search/?q=" + Uri.encode(q)
+        val src = sources(b)
+        val acc = LinkedHashMap<String, JSONObject>()
         dialog?.dismiss()
+        val msg = TextView(act)
+        msg.setPadding(dp(22), dp(14), dp(22), dp(6))
+        msg.text = "Ищу аудиокнигу…"
         dialog = AlertDialog.Builder(act)
             .setTitle(b.optString("title"))
-            .setMessage("Ищу аудиокнигу на «Книге в ухе»…\n«$q»")
+            .setView(msg)
             .setNegativeButton("Отмена") { _, _ -> searchToken++; disposeSearch() }
             .show()
 
+        fun step(i: Int) {
+            if (token != searchToken) return
+            // «Книга в ухе» нашла — второй запрос к ней не нужен; из интернета хватает одного поисковика
+            val haveKvu = acc.values.any { it.optBoolean("kvu") }
+            val haveWeb = acc.values.any { !it.optBoolean("kvu") }
+            val skip = (i == 1 && haveKvu) || (i == 3 && haveWeb)
+            if (i >= src.size) { finish(b, acc.values.toList(), src.last().second); return }
+            if (skip) { step(i + 1); return }
+            msg.text = "Ищу: ${src[i].first}…\nНайдено вариантов: ${acc.size}"
+            load(token, src[i].second) { list ->
+                for (o in list) {
+                    val u = o.optString("url")
+                    if (!acceptable(u)) continue
+                    if (i <= 1) o.put("kvu", true)
+                    if (!acc.containsKey(u)) acc[u] = o
+                }
+                step(i + 1)
+            }
+        }
+        step(0)
+    }
+
+    private val skipHosts = Regex(
+        "(wikipedia|livelib|fantlab|ozon\\.|wildberries|litres|labirint|chitai-gorod|bookmate|mybook|storytel|" +
+            "youtube|youtu\\.be|vk\\.com|ok\\.ru|dzen|yandex|bing\\.com|duckduckgo|google|mail\\.ru|rutube|" +
+            "pinterest|telegram|t\\.me|twitter|facebook|instagram|amazon|goodreads|kinopoisk|imdb)", RegexOption.IGNORE_CASE)
+
+    private fun acceptable(u: String): Boolean {
+        if (!u.startsWith("http")) return false
+        val host = Uri.parse(u).host ?: return false
+        if (skipHosts.containsMatchIn(host)) return false
+        if (host.contains("knigavuhe") && !Regex("/book/[^/]+/?$").containsMatchIn(u)) return false
+        return true
+    }
+
+    /** Открыть страницу в скрытом окне и собрать с неё ссылки-результаты. */
+    private fun load(token: Int, url: String, done: (List<JSONObject>) -> Unit) {
+        disposeSearch()
         val w = WebView(act)
         val s = w.settings
         s.javaScriptEnabled = true
@@ -349,6 +402,22 @@ class StrategyTab(
         s.blockNetworkImage = true
         CookieManager.getInstance().setAcceptCookie(true)
         var started = false
+        var finished = false
+        fun complete(list: List<JSONObject>) {
+            if (finished || token != searchToken) return
+            finished = true
+            disposeSearch()
+            done(list)
+        }
+        fun collect(n: Int) {
+            if (finished || token != searchToken) return
+            val v = searchView ?: return
+            v.evaluateJavascript(collectJs) { res ->
+                val list = parse(res)
+                if (list.isNotEmpty() || n >= 3) complete(list)
+                else h.postDelayed({ collect(n + 1) }, 1500)
+            }
+        }
         w.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val scheme = request?.url?.scheme ?: ""
@@ -358,47 +427,46 @@ class StrategyTab(
             override fun onPageFinished(view: WebView?, pageUrl: String?) {
                 if (started || token != searchToken) return
                 started = true
-                h.postDelayed({ collect(token, b, withAuthor, url, 1) }, 700)
+                h.postDelayed({ collect(1) }, 700)
             }
         }
         searchView = w
         searchHolder.addView(w, FrameLayout.LayoutParams(1, 1))
         w.loadUrl(url)
-        h.postDelayed({ if (token == searchToken && !started) { started = true; collect(token, b, withAuthor, url, 3) } }, 25000)
+        h.postDelayed({ if (!started) { started = true; collect(3) } }, 20000)
+        h.postDelayed({ complete(emptyList()) }, 35000)
     }
 
+    /** Результаты со страницы: «Книга в ухе», Bing, DuckDuckGo. */
     private val collectJs = """
         (function(){
           var out=[], seen={};
-          var as=document.querySelectorAll('a[href*="/book/"]');
-          for(var i=0;i<as.length;i++){
-            var a=as[i], href=a.href.split('#')[0].split('?')[0];
-            if(!/\/book\/[^\/]+\/?$/.test(href)) continue;
-            var t=(a.textContent||'').replace(/\s+/g,' ').trim();
-            var box=a.closest('[class*="bookkitem"],[class*="book_item"],[class*="bookitem"],[class*="book-item"],li,article')||a.parentElement;
-            var meta=box?(box.innerText||'').replace(/\s+/g,' ').trim():'';
-            if(seen[href]!==undefined){ var o=out[seen[href]]; if(t.length>o.title.length) o.title=t; if(meta.length>o.meta.length) o.meta=meta; continue; }
-            if(!t && !meta) continue;
+          function push(href,t,meta){
+            if(!href) return; href=href.split('#')[0];
+            t=(t||'').replace(/\s+/g,' ').trim(); meta=(meta||'').replace(/\s+/g,' ').trim();
+            if(seen[href]!==undefined){ var o=out[seen[href]]; if(t.length>o.title.length) o.title=t; if(meta.length>o.meta.length) o.meta=meta.slice(0,220); return; }
+            if(t.length<2) return;
             seen[href]=out.length; out.push({url:href,title:t,meta:meta.slice(0,220)});
           }
-          return JSON.stringify(out.filter(function(o){return o.title.length>1}).slice(0,15));
+          var h=location.hostname, i, a, box;
+          if(/bing\./.test(h)){
+            var items=document.querySelectorAll('li.b_algo');
+            for(i=0;i<items.length;i++){ a=items[i].querySelector('h2 a'); if(!a) continue;
+              var c=items[i].querySelector('.b_caption p, .b_lineclamp2, .b_algoSlug'); push(a.href,a.textContent,c?c.textContent:''); }
+          } else if(/duckduckgo\./.test(h)){
+            var rs=document.querySelectorAll('a.result__a');
+            for(i=0;i<rs.length;i++){ a=rs[i]; var u=a.href, m=u.match(/[?&]uddg=([^&]+)/); if(m) u=decodeURIComponent(m[1]);
+              box=a.closest('.result'); var sn=box?box.querySelector('.result__snippet'):null; push(u,a.textContent,sn?sn.textContent:''); }
+          } else {
+            var as=document.querySelectorAll('a[href*="/book/"]');
+            for(i=0;i<as.length;i++){ a=as[i]; var hr=a.href.split('?')[0];
+              if(!/\/book\/[^\/]+\/?$/.test(hr)) continue;
+              box=a.closest('[class*="bookkitem"],[class*="book_item"],[class*="bookitem"],[class*="book-item"],li,article')||a.parentElement;
+              push(hr,a.textContent,box?box.innerText:''); }
+          }
+          return JSON.stringify(out.slice(0,20));
         })()
     """.trimIndent()
-
-    private fun collect(token: Int, b: JSONObject, withAuthor: Boolean, page: String, n: Int) {
-        if (token != searchToken) return
-        val w = searchView ?: return
-        w.evaluateJavascript(collectJs) { res ->
-            if (token != searchToken) return@evaluateJavascript
-            val list = parse(res)
-            when {
-                list.isNotEmpty() -> { disposeSearch(); choose(b, list) }
-                n < 3 -> h.postDelayed({ collect(token, b, withAuthor, page, n + 1) }, 1500)
-                withAuthor -> search(b, false)        // с фамилией не нашлось — ищем только по названию
-                else -> { disposeSearch(); notFound(b, page) }
-            }
-        }
-    }
 
     private fun parse(res: String?): List<JSONObject> {
         val out = ArrayList<JSONObject>()
@@ -411,18 +479,36 @@ class StrategyTab(
         return out
     }
 
-    private fun choose(b: JSONObject, list: List<JSONObject>) {
+    private val audioHosts = Regex("(knigavuhe|akniga|izib|audiokniga|audioknigi|abook|audiobook|knigi-audio|audio-?kniga|bookaudio)", RegexOption.IGNORE_CASE)
+
+    private fun finish(b: JSONObject, list: List<JSONObject>, page: String) {
+        if (list.isEmpty()) { notFound(b, page); return }
+        val sur = surnameOf(b).lowercase()
+        val title = b.optString("title").lowercase()
+        fun score(o: JSONObject): Int {
+            val host = Uri.parse(o.optString("url")).host ?: ""
+            val text = (o.optString("title") + " " + o.optString("meta")).lowercase()
+            var s = 0
+            if (o.optBoolean("kvu")) s += 40
+            if (audioHosts.containsMatchIn(host)) s += 20
+            if (text.contains("аудиокниг") || text.contains("слушать")) s += 10
+            if (sur.length > 2 && text.contains(sur)) s += 15
+            if (title.length > 2 && text.contains(title)) s += 10
+            return s
+        }
+        choose(b, list.sortedByDescending { score(it) }.take(15))
+    }
+
+    private fun choose(b: JSONObject, sorted: List<JSONObject>) {
         dialog?.dismiss()
-        val surname = b.optString("author").split(Regex("[\\s,]+")).lastOrNull { it.length > 2 }?.lowercase() ?: ""
-        // сначала — где совпадает автор
-        val sorted = list.sortedByDescending { if (surname.isNotBlank() && it.optString("meta").lowercase().contains(surname)) 1 else 0 }
         val items = sorted.map { o ->
+            val host = (Uri.parse(o.optString("url")).host ?: "").removePrefix("www.")
             val meta = o.optString("meta").replace(o.optString("title"), "").trim(' ', '·', '-', '—')
-            fromHtml("<b>${TextUtils.htmlEncode(o.optString("title"))}</b>" +
-                if (meta.isNotBlank()) "<br><small>${TextUtils.htmlEncode(meta.take(140))}</small>" else "")
+            fromHtml("<b>${TextUtils.htmlEncode(o.optString("title"))}</b><br><small><font color='#2f6f4f'>${TextUtils.htmlEncode(host)}</font>" +
+                (if (meta.isNotBlank()) " · ${TextUtils.htmlEncode(meta.take(120))}" else "") + "</small>")
         }.toTypedArray()
         dialog = AlertDialog.Builder(act)
-            .setTitle("Какая аудиокнига? — ${b.optString("title")}")
+            .setTitle("Где слушать: ${b.optString("title")}")
             .setItems(items) { _, which ->
                 val url = sorted[which].optString("url")
                 LibraryHook.strategyFound(act, b.optInt("id"), url)
@@ -439,7 +525,7 @@ class StrategyTab(
         dialog?.dismiss()
         dialog = AlertDialog.Builder(act)
             .setTitle(b.optString("title"))
-            .setMessage("На «Книге в ухе» не нашлось. Можно открыть поиск в браузере и поделиться найденной страницей с «Аудиополкой».")
+            .setMessage("Аудиокнига не нашлась ни на «Книге в ухе», ни в поиске. Можно открыть поиск в браузере и поделиться найденной страницей с «Аудиополкой».")
             .setPositiveButton("Открыть в браузере") { _, _ ->
                 try { act.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(page))) } catch (e: Exception) {}
             }
