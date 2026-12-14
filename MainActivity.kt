@@ -67,6 +67,8 @@ class MainActivity : Activity() {
     private lateinit var tabShelf: Button
     private lateinit var tabAdd: Button
     private lateinit var tabSettings: Button
+    private lateinit var tabStrategy: Button
+    private lateinit var strategy: StrategyTab
     private lateinit var settingsScroll: ScrollView
     private lateinit var calStatus: TextView
     private lateinit var goalStatus: TextView
@@ -152,11 +154,13 @@ class MainActivity : Activity() {
         val tabs = LinearLayout(this)
         tabs.orientation = LinearLayout.HORIZONTAL
         tabShelf = tabButton("Моя полка") { showShelf() }
-        tabAdd = tabButton("＋ Добавить книгу") { showAdd() }
+        tabAdd = tabButton("＋ Добавить") { showAdd() }
+        tabStrategy = tabButton("Стратегия") { showStrategy() }
         tabSettings = tabButton("⚙") { showSettings() }
         tabs.addView(tabShelf, LinearLayout.LayoutParams(0, WRAP, 1f))
-        tabs.addView(tabAdd, LinearLayout.LayoutParams(0, WRAP, 1.5f))
-        tabs.addView(tabSettings, LinearLayout.LayoutParams(0, WRAP, 0.5f))
+        tabs.addView(tabAdd, LinearLayout.LayoutParams(0, WRAP, 1f))
+        tabs.addView(tabStrategy, LinearLayout.LayoutParams(0, WRAP, 1f))
+        tabs.addView(tabSettings, LinearLayout.LayoutParams(0, WRAP, 0.45f))
         root.addView(tabs, LinearLayout.LayoutParams(MATCH, WRAP))
 
         val content = FrameLayout(this)
@@ -176,6 +180,15 @@ class MainActivity : Activity() {
         // Невидимое окно, в котором открывается страница книги, чтобы достать список файлов
         probeHolder = FrameLayout(this)
         content.addView(probeHolder, FrameLayout.LayoutParams(1, 1))
+
+        // Вкладка «Стратегия»: журнал стратегий чтения из «Виртуальной библиотеки»
+        strategy = StrategyTab(this, probeHolder, { url ->
+            showAdd()
+            urlInput.setText(url)
+            findFiles()
+        }, { showSettings() })
+        strategy.view.visibility = View.GONE
+        content.addView(strategy.view, FrameLayout.LayoutParams(MATCH, MATCH))
         root.addView(content, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
         buildPlayer()
@@ -386,9 +399,17 @@ class MainActivity : Activity() {
         shelfScroll.visibility = if (tab == 0) View.VISIBLE else View.GONE
         addBox.visibility = if (tab == 1) View.VISIBLE else View.GONE
         settingsScroll.visibility = if (tab == 2) View.VISIBLE else View.GONE
+        strategy.view.visibility = if (tab == 3) View.VISIBLE else View.GONE
         tabShelf.isEnabled = tab != 0
         tabAdd.isEnabled = tab != 1
         tabSettings.isEnabled = tab != 2
+        tabStrategy.isEnabled = tab != 3
+    }
+
+    private fun showStrategy() {
+        showTab(3)
+        hideKeyboard()
+        strategy.onShow()
     }
 
     private fun showShelf() {
@@ -434,6 +455,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         searchToken++
         disposeProbe()
+        strategy.dispose()
         super.onDestroy()
     }
 

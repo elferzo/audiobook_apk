@@ -307,11 +307,45 @@ object LibraryHook {
         }
     }
 
-    private fun request(ctx: Context, method: String, path: String, body: String?): Pair<Int, String> {
+    // ---------- стратегии чтения (журнал библиотеки) ----------
+
+    /** Все стратегии журнала: текст и книги. Вызывать не из главного потока. */
+    fun strategies(ctx: Context): JSONObject {
+        val (code, body) = request(ctx, "GET", "/api/hooks/strategy", null)
+        if (code != 200) throw Exception(errorText(code, body))
+        return JSONObject(body)
+    }
+
+    /** Запрос к Claude через сервер библиотеки; стратегия сразу записывается в журнал. */
+    fun generateStrategy(ctx: Context, topic: String): JSONObject {
+        val (code, body) = request(ctx, "POST", "/api/hooks/strategy/generate",
+            JSONObject().put("topic", topic).toString(), 330_000)
+        if (code != 200) throw Exception(errorText(code, body))
+        return JSONObject(body)
+    }
+
+    /** Найдена страница аудиокниги для книги из стратегии. */
+    fun strategyFound(ctx: Context, bookId: Int, audioUrl: String) {
+        val app = ctx.applicationContext
+        io.execute {
+            try { request(app, "POST", "/api/hooks/strategy/$bookId", JSONObject().put("audioUrl", audioUrl).toString()) } catch (e: Exception) {}
+        }
+    }
+
+    private fun errorText(code: Int, body: String): String {
+        val d = try { JSONObject(body).optString("detail") } catch (e: Exception) { "" }
+        return when {
+            d.isNotBlank() -> d
+            code == 401 -> "Токен библиотеки не подходит"
+            else -> "Сервер ответил $code"
+        }
+    }
+
+    private fun request(ctx: Context, method: String, path: String, body: String?, readMs: Int = 20_000): Pair<Int, String> {
         val conn = URL(url(ctx) + path).openConnection() as HttpURLConnection
         conn.requestMethod = method
         conn.connectTimeout = 10_000
-        conn.readTimeout = 20_000
+        conn.readTimeout = readMs
         conn.setRequestProperty("Authorization", "Bearer " + token(ctx))
         if (body != null) {
             conn.doOutput = true
