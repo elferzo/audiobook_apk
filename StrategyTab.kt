@@ -138,7 +138,7 @@ class StrategyTab(
                     loaded = true
                     data = o.optJSONArray("strategies") ?: JSONArray()
                     claude = o.optBoolean("claude", false)
-                    if (!busy) genStatus.text = if (claude) "" else "На сервере библиотеки не задан ключ Claude API — составить новую стратегию пока нельзя."
+                    if (!busy) genStatus.text = if (claude) "" else "На сервере библиотеки не задан ключ ИИ (VL_AI_API_KEY) — составить новую стратегию пока нельзя."
                     if (open.isEmpty() && data.length() > 0) open.add(data.getJSONObject(0).optInt("id"))
                     render()
                 }
