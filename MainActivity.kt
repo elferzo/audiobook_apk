@@ -619,7 +619,7 @@ class MainActivity : Activity() {
         val bar = LinearLayout(this)
         bar.orientation = LinearLayout.HORIZONTAL
         val hint = TextView(this)
-        hint.text = "Пройдите проверку, нажмите Play на книге, подождите 5 секунд и жмите «Готово»"
+        hint.text = "Нажмите Play на книге, затем «Все главы» (если глав много), потом «Готово — забрать»"
         hint.textSize = 12f
         hint.setPadding(dp(8), dp(4), dp(8), dp(4))
         val w = WebView(this)
@@ -629,7 +629,17 @@ class MainActivity : Activity() {
         s.mediaPlaybackRequiresUserGesture = false
         CookieManager.getInstance().setAcceptCookie(true)
         val seen: MutableList<String> = Collections.synchronizedList(ArrayList<String>())
+        val hook = "(function(){if(window.__vlHook)return;window.__vlHook=1;var p=HTMLMediaElement.prototype.play;" +
+            "HTMLMediaElement.prototype.play=function(){window.__vlM=this;return p.apply(this,arguments);};})();"
+        val skip = "(function(){var a=window.__vlM||document.querySelector('audio');if(!a)return 'noaudio';" +
+            "try{a.muted=true;if(a.duration&&isFinite(a.duration)){a.currentTime=Math.max(0,a.duration-0.4);}" +
+            "if(a.paused)a.play();}catch(e){}return 'ok';})();"
+        var walking = false
         w.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                view?.evaluateJavascript(hook, null)
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val sc = request?.url?.scheme ?: ""
                 return !(sc == "http" || sc == "https")
@@ -653,6 +663,7 @@ class MainActivity : Activity() {
                 if (list.isEmpty()) {
                     toast("Файлов пока нет — нажмите Play, подождите и повторите")
                 } else {
+                    walking = false
                     dlg.dismiss()
                     w.destroy()
                     searchToken++
@@ -661,10 +672,37 @@ class MainActivity : Activity() {
                 }
             }
         }
+        val walk = button("Все главы") {
+            if (walking) return@button
+            walking = true
+            hint.text = "Перебираю главы… (найдено: ${seen.size}). Не закрывайте окно."
+            var lastCount = -1
+            var same = 0
+            var rounds = 0
+            val step = object : Runnable {
+                override fun run() {
+                    if (!walking || !dlg.isShowing) { walking = false; return }
+                    rounds++
+                    if (seen.size == lastCount) same++ else { same = 0; lastCount = seen.size }
+                    hint.text = "Перебираю главы… найдено файлов: ${seen.size}"
+                    if (same >= 4 || rounds > 400) {
+                        walking = false
+                        hint.text = "Найдено файлов: ${seen.size}. Нажмите «Готово — забрать»"
+                        return
+                    }
+                    w.evaluateJavascript(skip, null)
+                    h.postDelayed(this, 2500)
+                }
+            }
+            w.evaluateJavascript("(function(){var a=window.__vlM||document.querySelector('audio');if(a&&a.paused)a.play();})();", null)
+            h.postDelayed(step, 3000)
+        }
         val close = button("Закрыть") {
+            walking = false
             dlg.dismiss()
             w.destroy()
         }
+        bar.addView(walk, LinearLayout.LayoutParams(0, WRAP, 1f))
         bar.addView(ok, LinearLayout.LayoutParams(0, WRAP, 1f))
         bar.addView(close, LinearLayout.LayoutParams(0, WRAP, 1f))
         root.addView(bar, LinearLayout.LayoutParams(MATCH, WRAP))
