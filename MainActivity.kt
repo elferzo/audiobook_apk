@@ -629,12 +629,35 @@ class MainActivity : Activity() {
         s.mediaPlaybackRequiresUserGesture = false
         CookieManager.getInstance().setAcceptCookie(true)
         val seen: MutableList<String> = Collections.synchronizedList(ArrayList<String>())
-        val hook = "(function(){if(window.__vlHook)return;window.__vlHook=1;var p=HTMLMediaElement.prototype.play;" +
-            "HTMLMediaElement.prototype.play=function(){window.__vlM=this;return p.apply(this,arguments);};})();"
+        val hook = """
+(function(){if(window.__vlHook)return;window.__vlHook=1;window.__vlU=[];
+var re=/https?:\/\/[^"'\s<>\\]+?\.(?:mp3|m4a|m4b)(?:\?[^"'\s<>\\]*)?/gi;
+function scan(t){try{t=String(t).replace(/\\\//g,'/');var m=t.match(re);if(m)for(var i=0;i<m.length;i++)if(window.__vlU.indexOf(m[i])<0)window.__vlU.push(m[i]);}catch(e){}}
+var p=HTMLMediaElement.prototype.play;HTMLMediaElement.prototype.play=function(){window.__vlM=this;scan(this.currentSrc||this.src);return p.apply(this,arguments);};
+var f=window.fetch;if(f)window.fetch=function(){var r=f.apply(this,arguments);try{r.then(function(x){x.clone().text().then(scan)})}catch(e){}return r;};
+var o=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(){this.addEventListener('load',function(){try{scan(this.responseText)}catch(e){}});return o.apply(this,arguments);};
+})();
+"""
         val skip = "(function(){var a=window.__vlM||document.querySelector('audio');if(!a)return 'noaudio';" +
             "try{a.muted=true;if(a.duration&&isFinite(a.duration)){a.currentTime=Math.max(0,a.duration-0.4);}" +
             "if(a.paused)a.play();}catch(e){}return 'ok';})();"
         var walking = false
+        fun pull(done: () -> Unit) {
+            w.evaluateJavascript("JSON.stringify(window.__vlU||[])") { r ->
+                try {
+                    val inner = JSONTokener(r ?: "null").nextValue()
+                    if (inner is String) {
+                        val arr = JSONArray(inner)
+                        for (k in 0 until arr.length()) {
+                            val u = arr.optString(k)
+                            if (u.startsWith("http") && !seen.contains(u)) seen.add(u)
+                        }
+                    }
+                } catch (e: Exception) {
+                }
+                done()
+            }
+        }
         w.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 view?.evaluateJavascript(hook, null)
@@ -655,8 +678,7 @@ class MainActivity : Activity() {
                 return null
             }
         }
-        val ok = button("Готово — забрать") {
-            w.evaluateJavascript(js) { res ->
+        val ok = button("Готово — забрать") { pull { w.evaluateJavascript(js) { res ->
                 val o = parseResult(res)
                 var list = tracksOf(o)
                 if (list.isEmpty()) synchronized(seen) { list = seen.map { Found(it, "", 1) } }
@@ -670,8 +692,7 @@ class MainActivity : Activity() {
                     probeDone = false
                     finishFound(searchToken, page, o, list)
                 }
-            }
-        }
+            } } }
         val walk = button("Все главы") {
             if (walking) return@button
             walking = true
@@ -691,6 +712,7 @@ class MainActivity : Activity() {
                         return
                     }
                     w.evaluateJavascript(skip, null)
+                    pull { }
                     h.postDelayed(this, 2500)
                 }
             }
