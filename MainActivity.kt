@@ -587,14 +587,93 @@ class MainActivity : Activity() {
                         for (u in captured) fallback.add(Found(u, "", 1))
                     }
                     if (fallback.isNotEmpty()) finishFound(token, page, o, fallback)
-                    else failSearch(
-                        token,
-                        "Аудиофайлы на странице не найдены. Проверьте, что это ссылка на страницу самой книги, а не на каталог."
-                    )
+                    else {
+                        failSearch(
+                            token,
+                            "Аудиофайлы на странице не найдены. Проверьте, что это ссылка на страницу самой книги, а не на каталог."
+                        )
+                        offerManual(page, js)
+                    }
                 }
                 else -> h.postDelayed({ attempt(token, js, n + 1, page) }, 2000)
             }
         }
+    }
+
+
+    // Запасной путь: сайт просит пройти проверку или запускает звук только после нажатия Play.
+    // Открываем страницу на весь экран, человек сам нажимает что нужно, потом «Готово — забрать».
+    private fun offerManual(page: String, js: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Открыть страницу самому?")
+            .setMessage("Возможно, сайт просит пройти проверку («Я не робот») или отдаёт звук только после нажатия Play. Откройте страницу, сделайте это, затем нажмите «Готово — забрать».")
+            .setPositiveButton("Открыть") { _, _ -> manualBrowse(page, js) }
+            .setNegativeButton("Нет", null)
+            .show()
+    }
+
+    private fun manualBrowse(page: String, js: String) {
+        val dlg = android.app.Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar)
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.HORIZONTAL
+        val hint = TextView(this)
+        hint.text = "Пройдите проверку, нажмите Play на книге, подождите 5 секунд и жмите «Готово»"
+        hint.textSize = 12f
+        hint.setPadding(dp(8), dp(4), dp(8), dp(4))
+        val w = WebView(this)
+        val s = w.settings
+        s.javaScriptEnabled = true
+        s.domStorageEnabled = true
+        s.mediaPlaybackRequiresUserGesture = false
+        CookieManager.getInstance().setAcceptCookie(true)
+        val seen: MutableList<String> = Collections.synchronizedList(ArrayList<String>())
+        w.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val sc = request?.url?.scheme ?: ""
+                return !(sc == "http" || sc == "https")
+            }
+
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                val uri = request?.url ?: return null
+                val path = (uri.path ?: "").lowercase()
+                if (path.endsWith(".mp3") || path.endsWith(".m4a") || path.endsWith(".m4b")) {
+                    val u = uri.toString()
+                    if (!seen.contains(u)) seen.add(u)
+                }
+                return null
+            }
+        }
+        val ok = button("Готово — забрать") {
+            w.evaluateJavascript(js) { res ->
+                val o = parseResult(res)
+                var list = tracksOf(o)
+                if (list.isEmpty()) synchronized(seen) { list = seen.map { Found(it, "", 1) } }
+                if (list.isEmpty()) {
+                    toast("Файлов пока нет — нажмите Play, подождите и повторите")
+                } else {
+                    dlg.dismiss()
+                    w.destroy()
+                    searchToken++
+                    probeDone = false
+                    finishFound(searchToken, page, o, list)
+                }
+            }
+        }
+        val close = button("Закрыть") {
+            dlg.dismiss()
+            w.destroy()
+        }
+        bar.addView(ok, LinearLayout.LayoutParams(0, WRAP, 1f))
+        bar.addView(close, LinearLayout.LayoutParams(0, WRAP, 1f))
+        root.addView(bar, LinearLayout.LayoutParams(MATCH, WRAP))
+        root.addView(hint, LinearLayout.LayoutParams(MATCH, WRAP))
+        root.addView(w, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        dlg.setContentView(root)
+        dlg.setCancelable(false)
+        dlg.show()
+        w.loadUrl(page)
     }
 
     private fun parseResult(res: String?): JSONObject {
