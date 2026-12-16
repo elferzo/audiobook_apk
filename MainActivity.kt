@@ -285,6 +285,7 @@ class MainActivity : Activity() {
         row.addView(button("Вставить") { pasteLink() }, LinearLayout.LayoutParams(0, WRAP, 1f))
         row.addView(button("Найти файлы") { findFiles() }, LinearLayout.LayoutParams(0, WRAP, 1f))
         form.addView(row, LinearLayout.LayoutParams(MATCH, WRAP))
+        form.addView(button("Добавить из файлов телефона") { pickLocal() }, LinearLayout.LayoutParams(MATCH, WRAP))
 
         addStatus = label("", 13f, false)
         addStatus.setPadding(0, dp(4), 0, dp(4))
@@ -479,6 +480,114 @@ class MainActivity : Activity() {
         } else {
             urlInput.setText(t.trim())
         }
+    }
+
+
+    // ---------- книга из файлов, уже лежащих на телефоне ----------
+
+    private val REQ_LOCAL = 7712
+
+    private fun pickLocal() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        i.addCategory(Intent.CATEGORY_OPENABLE)
+        i.type = "*/*"
+        i.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("audio/*", "application/ogg"))
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        try {
+            startActivityForResult(i, REQ_LOCAL)
+        } catch (e: Exception) {
+            toast("Не открывается выбор файлов: ${e.message}")
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_LOCAL || resultCode != RESULT_OK || data == null) return
+        val uris = ArrayList<Uri>()
+        val clip = data.clipData
+        if (clip != null) {
+            for (k in 0 until clip.itemCount) uris.add(clip.getItemAt(k).uri)
+        } else {
+            data.data?.let { uris.add(it) }
+        }
+        if (uris.isEmpty()) return
+        val named = uris.map { Pair(it, displayName(it)) }.sortedWith { a, b -> naturalCompare(a.second, b.second) }
+        val box = EditText(this)
+        box.inputType = InputType.TYPE_CLASS_TEXT
+        box.setText("Новая книга")
+        box.selectAll()
+        AlertDialog.Builder(this)
+            .setTitle("Название книги (файлов: ${named.size})")
+            .setView(box)
+            .setPositiveButton("Добавить") { _, _ ->
+                importLocal(named, box.text.toString().trim().ifEmpty { "Книга" })
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun displayName(u: Uri): String {
+        try {
+            contentResolver.query(u, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) return c.getString(0) ?: ""
+            }
+        } catch (e: Exception) {
+        }
+        return u.lastPathSegment ?: "file"
+    }
+
+    private fun naturalCompare(a: String, b: String): Int {
+        val ra = Regex("\\d+|\\D+").findAll(a.lowercase()).map { it.value }.toList()
+        val rb = Regex("\\d+|\\D+").findAll(b.lowercase()).map { it.value }.toList()
+        for (i in 0 until minOf(ra.size, rb.size)) {
+            val x = ra[i]
+            val y = rb[i]
+            val c = if (x[0].isDigit() && y[0].isDigit()) {
+                val nx = x.toBigInteger()
+                val ny = y.toBigInteger()
+                nx.compareTo(ny)
+            } else x.compareTo(y)
+            if (c != 0) return c
+        }
+        return ra.size - rb.size
+    }
+
+    private fun importLocal(items: List<Pair<Uri, String>>, title: String) {
+        val id = "l" + Integer.toHexString((title + items.joinToString("|") { it.second } + System.currentTimeMillis()).hashCode())
+        val b = Book(id, Store.dirFor(this, id))
+        b.title = title
+        b.page = "local:$id"
+        addStatus.text = "Копирую файлы…"
+        Thread {
+            try {
+                b.dir.mkdirs()
+                for (i in items.indices) {
+                    val (uri, name) = items[i]
+                    var ext = name.substringAfterLast('.', "mp3").lowercase()
+                    if (ext != "mp3" && ext != "m4a" && ext != "m4b" && ext != "ogg" && ext != "aac") ext = "mp3"
+                    val file = String.format("%03d.%s", i + 1, ext)
+                    h.post { addStatus.text = "Копирую ${i + 1} из ${items.size}…" }
+                    val inp = contentResolver.openInputStream(uri) ?: throw Exception("не открывается $name")
+                    inp.use { src ->
+                        java.io.FileOutputStream(java.io.File(b.dir, file)).use { dst -> src.copyTo(dst) }
+                    }
+                    val t = name.substringBeforeLast('.', name).trim()
+                    b.tracks.add(Track(if (t.isNotEmpty()) t else "Глава ${i + 1}", "", file))
+                }
+                b.saveMeta()
+                h.post {
+                    addStatus.text = ""
+                    toast("Добавлено: «$title», глав: ${items.size}")
+                    showShelf()
+                }
+            } catch (e: Exception) {
+                b.dir.deleteRecursively()
+                h.post {
+                    addStatus.text = "Не удалось добавить: ${e.message}"
+                }
+            }
+        }.start()
     }
 
     // ---------- поиск файлов по ссылке ----------
